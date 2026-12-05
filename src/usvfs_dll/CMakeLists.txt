@@ -6,6 +6,9 @@ find_package(Boost CONFIG REQUIRED COMPONENTS thread)
 find_package(spdlog CONFIG REQUIRED)
 
 file(GLOB sources "*.cpp" "*.h")
+if (NOT (USVFS_ENABLE_MO2_252_ACCEL AND CMAKE_SIZEOF_VOID_P EQUAL 8))
+    list(REMOVE_ITEM sources "${CMAKE_CURRENT_SOURCE_DIR}/mo2_252_accel.cpp")
+endif()
 source_group("" FILES ${sources})
 
 file(GLOB hooks "hooks/*.cpp" "hooks/*.h")
@@ -34,6 +37,9 @@ target_link_libraries(usvfs_dll
     Boost::thread spdlog::spdlog_header_only
     Shlwapi)
 target_compile_definitions(usvfs_dll PRIVATE BUILDING_USVFS_DLL)
+if (USVFS_ENABLE_MO2_252_ACCEL AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_compile_definitions(usvfs_dll PRIVATE USVFS_ENABLE_MO2_252_ACCEL=1)
+endif()
 set_target_properties(usvfs_dll
     PROPERTIES
     ARCHIVE_OUTPUT_NAME usvfs${ARCH_POSTFIX}

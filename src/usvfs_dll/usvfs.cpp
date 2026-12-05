@@ -24,6 +24,9 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "bulk_scan.h"
 #include "hookcallcontext.h"
 #include "hookmanager.h"
+#if defined(USVFS_ENABLE_MO2_252_ACCEL) && (defined(_M_X64) || defined(__x86_64__))
+#include "mo2_252_accel.h"
+#endif
 #include "loghelpers.h"
 #include "redirectiontree.h"
 #include "usvfs_version.h"
@@ -429,6 +432,9 @@ void __cdecl InitHooks(LPVOID parameters, size_t)
 
     auto context   = manager->context();
     auto exePath   = boost::dll::program_location();
+#if defined(USVFS_ENABLE_MO2_252_ACCEL) && (defined(_M_X64) || defined(__x86_64__))
+    usvfs::mo2accel::onGameInitHooks(context, exePath);
+#endif
     auto libraries = context->librariesToForceLoad(exePath.filename().c_str());
     for (auto library : libraries) {
       if (std::filesystem::exists(library)) {
@@ -1287,43 +1293,79 @@ static void flushPendingLinks()
   }
 
   std::vector<ScannedRoot> scanned(ops.size());
+  std::vector<std::size_t> missIndices;
+  missIndices.reserve(dirIndices.size());
+  std::uint64_t preScanHits   = 0;
+  std::uint64_t preScanMisses = 0;
+  long long preScanBgMs       = 0;
   if (!dirIndices.empty()) {
-    const unsigned int hw = std::thread::hardware_concurrency();
-    const std::size_t numThreads = std::min<std::size_t>(
-        dirIndices.size(), std::clamp<std::size_t>(hw ? hw : 8, 4, 16));
-    std::atomic<std::size_t> nextWork{0};
-    auto worker = [&]() {
-      for (;;) {
-        const std::size_t slot = nextWork.fetch_add(1, std::memory_order_relaxed);
-        if (slot >= dirIndices.size()) {
-          break;
-        }
-        const std::size_t idx = dirIndices[slot];
-        const auto& op        = ops[idx];
-        ScannedRoot sr;
-        try {
-          std::string srcPrefixU8 =
+#if defined(USVFS_ENABLE_MO2_252_ACCEL) && (defined(_M_X64) || defined(__x86_64__))
+    std::unordered_map<std::wstring, ScannedRoot> preScanned;
+    usvfs::mo2accel::takePreScannedMods(preScanned, preScanBgMs);
+    if (!preScanned.empty()) {
+      for (std::size_t idx : dirIndices) {
+        const auto& op         = ops[idx];
+        const std::wstring key = usvfs::bulk::normalizeLowerPathW(op.source);
+        auto it                = preScanned.find(key);
+        if (it != preScanned.end() && it->second.valid) {
+          std::string expectedPref =
               wideToUtf8Fast(op.source.c_str(), static_cast<int>(op.source.size()));
-          srcPrefixU8.push_back('\\');
-          sr.valid = scanDirectoryTree(
-              op.source, srcPrefixU8, skipDirs, skipSuffixes,
-              [](std::string_view name) { return shouldAddToInverseTree(name); }, sr.root,
-              sr.nodeCount, sr.stringBytes);
-        } catch (...) {
-          sr.valid = false;
+          expectedPref.push_back('\\');
+          if (it->second.root.sourcePrefixU8 == expectedPref) {
+            scanned[idx] = std::move(it->second);
+            ++preScanHits;
+            continue;
+          }
         }
-        scanned[idx] = std::move(sr);
+        ++preScanMisses;
+        missIndices.push_back(idx);
       }
-    };
-
-    if (numThreads <= 1) {
-      worker();
+      // Leftover preScanned entries are freed naturally when scope ends (or moved into async bag)
     } else {
-      std::vector<std::thread> threads;
-      threads.reserve(numThreads);
-      ThreadJoinGuard joinGuard{threads};
-      for (std::size_t t = 0; t < numThreads; ++t) {
-        threads.emplace_back(worker);
+      missIndices = dirIndices;
+    }
+#else
+    missIndices = dirIndices;
+#endif
+
+    if (!missIndices.empty()) {
+      const unsigned int hw = std::thread::hardware_concurrency();
+      const std::size_t numThreads = std::min<std::size_t>(
+          missIndices.size(), std::clamp<std::size_t>(hw ? hw : 8, 4, 16));
+      std::atomic<std::size_t> nextWork{0};
+      auto worker = [&]() {
+        for (;;) {
+          const std::size_t slot = nextWork.fetch_add(1, std::memory_order_relaxed);
+          if (slot >= missIndices.size()) {
+            break;
+          }
+          const std::size_t idx = missIndices[slot];
+          const auto& op        = ops[idx];
+          ScannedRoot sr;
+          try {
+            std::string srcPrefixU8 =
+                wideToUtf8Fast(op.source.c_str(), static_cast<int>(op.source.size()));
+            srcPrefixU8.push_back('\\');
+            sr.valid = scanDirectoryTree(
+                op.source, srcPrefixU8, skipDirs, skipSuffixes,
+                [](std::string_view name) { return shouldAddToInverseTree(name); },
+                sr.root, sr.nodeCount, sr.stringBytes);
+          } catch (...) {
+            sr.valid = false;
+          }
+          scanned[idx] = std::move(sr);
+        }
+      };
+
+      if (numThreads <= 1) {
+        worker();
+      } else {
+        std::vector<std::thread> threads;
+        threads.reserve(numThreads);
+        ThreadJoinGuard joinGuard{threads};
+        for (std::size_t t = 0; t < numThreads; ++t) {
+          threads.emplace_back(worker);
+        }
       }
     }
   }
@@ -1750,6 +1792,13 @@ static void flushPendingLinks()
   if (dirIndices.size() >= 64) {
     deferFreeOffCriticalPath(keepMergedForAsyncFree, scanned, ops);
   }
+#if defined(USVFS_ENABLE_MO2_252_ACCEL) && (defined(_M_X64) || defined(__x86_64__))
+  usvfs::mo2accel::onBulkLinkFinished(preScanHits, preScanMisses, preScanBgMs);
+#else
+  (void)preScanHits;
+  (void)preScanMisses;
+  (void)preScanBgMs;
+#endif
 }
 
 BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
@@ -1931,8 +1980,14 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reasonForCall, LPVOID)
   switch (reasonForCall) {
   case DLL_PROCESS_ATTACH: {
     dllModule = module;
+#if defined(USVFS_ENABLE_MO2_252_ACCEL) && (defined(_M_X64) || defined(__x86_64__))
+    usvfs::mo2accel::onDllProcessAttach();
+#endif
   } break;
   case DLL_PROCESS_DETACH: {
+#if defined(USVFS_ENABLE_MO2_252_ACCEL) && (defined(_M_X64) || defined(__x86_64__))
+    usvfs::mo2accel::onDllProcessDetach();
+#endif
     if (exceptionHandler)
       ::RemoveVectoredExceptionHandler(exceptionHandler);
   } break;

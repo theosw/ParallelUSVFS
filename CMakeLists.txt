@@ -72,6 +72,9 @@ install(FILES LICENSE DESTINATION .)
 install(DIRECTORY licenses DESTINATION .)
 
 option(USVFS_BUILD_BENCHMARKS "Build USVFS benchmarks along with the tests." OFF)
+option(USVFS_ENABLE_MO2_252_ACCEL
+       "Enable optional ModOrganizer 2.5.2 startup and launch accelerators (x64 only)."
+       OFF)
 
 if (BUILD_TESTING)
     enable_testing()
