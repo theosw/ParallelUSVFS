@@ -70,9 +70,22 @@ bool isMasterAccelDisabled() noexcept
   return isEnvFlagSet(L"USVFS_NO_MO2_ACCEL");
 }
 
-bool getPeImageSize(const std::uint8_t* base, std::size_t& outSize) noexcept
+bool pinSelfModuleOnce() noexcept
 {
-  outSize = 0;
+  static const bool pinned = []() noexcept {
+    HMODULE selfMod = nullptr;
+    return ::GetModuleHandleExW(
+               GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+               reinterpret_cast<LPCWSTR>(&pinSelfModuleOnce), &selfMod) != 0;
+  }();
+  return pinned;
+}
+
+bool getPeIdentity(const std::uint8_t* base, std::size_t& outSize,
+                   std::uint32_t& outTimeDateStamp) noexcept
+{
+  outSize          = 0;
+  outTimeDateStamp = 0;
   if (!base) {
     return false;
   }
@@ -86,8 +99,19 @@ bool getPeImageSize(const std::uint8_t* base, std::size_t& outSize) noexcept
       nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
     return false;
   }
-  outSize = nt->OptionalHeader.SizeOfImage;
+  outSize          = nt->OptionalHeader.SizeOfImage;
+  outTimeDateStamp = nt->FileHeader.TimeDateStamp;
   return true;
+}
+
+std::uint64_t queryDirLastWriteTime(const std::wstring& pathW) noexcept
+{
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!::GetFileAttributesExW(pathW.c_str(), GetFileExInfoStandard, &fad)) {
+    return 0;
+  }
+  return (static_cast<std::uint64_t>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+         fad.ftLastWriteTime.dwLowDateTime;
 }
 
 bool shouldAddToInverseTreeLocal(std::string_view name) noexcept
@@ -182,7 +206,8 @@ bool readIniSettingsDir(const std::wstring& iniPath, const std::wstring& default
     const std::size_t pos                = modDir.find(kBaseTok);
     if (pos != std::wstring::npos) {
       modDir.replace(pos, kBaseTok.size(), baseDir);
-    } else if (modDir.size() < 2 || modDir[1] != L':') {
+    } else if (!((modDir.size() >= 2 && modDir[1] == L':') ||
+                 (modDir.size() >= 2 && modDir[0] == L'\\' && modDir[1] == L'\\'))) {
       modDir = baseDir + L"\\" + modDir;
     }
   }
@@ -214,27 +239,20 @@ std::wstring discoverMo2ModsDirectory(const std::wstring& exeDir)
   // 2. Global MO2 instance (if not portable.txt): check HKCU CurrentInstance
   if (::GetFileAttributesW((exeDir + L"\\portable.txt").c_str()) ==
       INVALID_FILE_ATTRIBUTES) {
-    HKEY hKey = nullptr;
-    if (::RegOpenKeyExW(HKEY_CURRENT_USER,
-                        L"Software\\Mod Organizer Team\\Mod Organizer", 0, KEY_READ,
-                        &hKey) == ERROR_SUCCESS) {
-      wchar_t instBuf[512]{};
-      DWORD sz   = sizeof(instBuf);
-      DWORD type = 0;
-      const LSTATUS st =
-          ::RegQueryValueExW(hKey, L"CurrentInstance", nullptr, &type,
-                             reinterpret_cast<LPBYTE>(instBuf), &sz);
-      ::RegCloseKey(hKey);
-      if (st == ERROR_SUCCESS && type == REG_SZ && instBuf[0] != L'\0') {
-        wchar_t localApp[MAX_PATH * 2]{};
-        const DWORD nLocal = ::GetEnvironmentVariableW(
-            L"LOCALAPPDATA", localApp, static_cast<DWORD>(std::size(localApp)));
-        if (nLocal > 0 && nLocal < std::size(localApp)) {
-          const std::wstring instDir =
-              std::wstring(localApp, nLocal) + L"\\ModOrganizer\\" + instBuf;
-          if (readIniSettingsDir(instDir + L"\\ModOrganizer.ini", instDir, result)) {
-            return result;
-          }
+    wchar_t instBuf[512]{};
+    DWORD sz         = sizeof(instBuf);
+    const LSTATUS st = ::RegGetValueW(
+        HKEY_CURRENT_USER, L"Software\\Mod Organizer Team\\Mod Organizer",
+        L"CurrentInstance", RRF_RT_REG_SZ, nullptr, instBuf, &sz);
+    if (st == ERROR_SUCCESS && instBuf[0] != L'\0') {
+      wchar_t localApp[MAX_PATH * 2]{};
+      const DWORD nLocal = ::GetEnvironmentVariableW(
+          L"LOCALAPPDATA", localApp, static_cast<DWORD>(std::size(localApp)));
+      if (nLocal > 0 && nLocal < std::size(localApp)) {
+        const std::wstring instDir =
+            std::wstring(localApp, nLocal) + L"\\ModOrganizer\\" + instBuf;
+        if (readIniSettingsDir(instDir + L"\\ModOrganizer.ini", instDir, result)) {
+          return result;
         }
       }
     }
@@ -299,6 +317,20 @@ bool wcsPathEqCI(const wchar_t* a, std::size_t aLen, const wchar_t* b,
   return true;
 }
 
+bool isSimpleAsciiPathW(const wchar_t* s, std::size_t len) noexcept
+{
+  for (std::size_t i = 0; i < len; ++i) {
+    const wchar_t ch = s[i];
+    if (ch > 0x7F || ch == L'~') {
+      return false;
+    }
+    if (ch == L'.' && i + 1 < len && s[i + 1] == L'.') {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool extractMsvcPathSpan(const std::uint8_t* entry, const wchar_t*& outPtr,
                          std::size_t& outLen, bool& outIsFullPath) noexcept
 {
@@ -311,7 +343,7 @@ bool extractMsvcPathSpan(const std::uint8_t* entry, const wchar_t*& outPtr,
   std::size_t end = len;
   while (end > 0 && (s[end - 1] == L'\\' || s[end - 1] == L'/'))
     --end;
-  if (end == 0)
+  if (end == 0 || !isSimpleAsciiPathW(s, end))
     return false;
   bool hasSlash = false;
   for (std::size_t i = 0; i < end; ++i) {
@@ -376,6 +408,11 @@ int pebConfirmNoneLoaded(const std::uint8_t* first, const std::uint8_t* last) no
             (full->Buffer && full->Length) ? (full->Length / sizeof(wchar_t)) : 0;
         const std::size_t baseLen =
             (base->Buffer && base->Length) ? (base->Length / sizeof(wchar_t)) : 0;
+        if ((fullLen > 0 && !isSimpleAsciiPathW(full->Buffer, fullLen)) ||
+            (baseLen > 0 && !isSimpleAsciiPathW(base->Buffer, baseLen))) {
+          result = 0;
+          break;
+        }
         for (std::size_t i = 0; i < nSpans; ++i) {
           if (spans[i].isFull) {
             if (fullLen > 0 &&
@@ -461,10 +498,14 @@ void installReShadePebFastCheck() noexcept
   if (!hDxgi || !hNtdll)
     return;
 
-  const auto* base   = reinterpret_cast<const std::uint8_t*>(hDxgi);
-  std::size_t imgSz  = 0;
-  constexpr std::uintptr_t kRvaCheck = 0x41350;
-  if (!getPeImageSize(base, imgSz) || imgSz < 0x413A0) {
+  const auto* base               = reinterpret_cast<const std::uint8_t*>(hDxgi);
+  std::size_t imgSz              = 0;
+  std::uint32_t timeDateStamp    = 0;
+  constexpr std::uintptr_t kRvaCheck      = 0x41350;
+  constexpr std::uint32_t kReshadeStamp   = 0x66e5a620u;
+  constexpr std::size_t kReshadeImageSize = 0x493000u;
+  if (!getPeIdentity(base, imgSz, timeDateStamp) || timeDateStamp != kReshadeStamp ||
+      imgSz != kReshadeImageSize) {
     return;
   }
 
@@ -482,8 +523,12 @@ void installReShadePebFastCheck() noexcept
     return;
   }
 
+  if (!pinSelfModuleOnce()) {
+    return;
+  }
+
   auto* tramp = static_cast<std::uint8_t*>(
-      ::VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+      ::VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
   if (!tramp)
     return;
   std::memcpy(tramp, base + kRvaCheck, 14);
@@ -492,6 +537,11 @@ void installReShadePebFastCheck() noexcept
   std::memset(tramp + 16, 0, 4);
   const auto retAddr = reinterpret_cast<std::uintptr_t>(base + kRvaCheck + 14);
   std::memcpy(tramp + 20, &retAddr, 8);
+  DWORD trampOldProt = 0;
+  if (!::VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &trampOldProt)) {
+    ::VirtualFree(tramp, 0, MEM_RELEASE);
+    return;
+  }
   ::FlushInstructionCache(::GetCurrentProcess(), tramp, 28);
   o_ReShadeDelayedCheck = reinterpret_cast<ReShadeDelayedCheckFn>(tramp);
 
@@ -653,7 +703,22 @@ void startSkyrimSkseDllPrefetch(usvfs::HookContext* ctx,
     return;
   for (auto& cp : cfgPaths)
     paths.push_back(std::move(cp));
-  paths.push_back((gameDir / L"Data" / L"Skyrim - Shaders.bsa").wstring());
+  {
+    const std::wstring physShaders = (gameDir / L"Data" / L"Skyrim - Shaders.bsa").wstring();
+    const std::string shadersU8 =
+        ush::string_cast<std::string>(physShaders, ush::CodePage::UTF8);
+    bool addedVirtualShaders = false;
+    if (auto sNode = ctx->redirectionTable()->findNodeView(shadersU8)) {
+      const char* tgt = sNode->data().linkTarget.c_str();
+      if (tgt && *tgt) {
+        paths.push_back(ush::string_cast<std::wstring>(tgt, ush::CodePage::UTF8));
+        addedVirtualShaders = true;
+      }
+    }
+    if (!addedVirtualShaders) {
+      paths.push_back(physShaders);
+    }
+  }
   {
     const std::wstring enbCacheDir = (gameDir / L"enbcache").wstring();
     WIN32_FIND_DATAW fd{};
@@ -784,11 +849,15 @@ std::unordered_set<std::wstring> g_mo2ModsNoIniTweaks;
 struct PreScannedEntry
 {
   ScannedRoot scanned;
+  std::wstring origPathW;
+  std::uint64_t rootLastWriteTime{0};
   std::atomic<bool> usedByDirRefresh{false};
 
   PreScannedEntry() = default;
   PreScannedEntry(PreScannedEntry&& o) noexcept
       : scanned(std::move(o.scanned)),
+        origPathW(std::move(o.origPathW)),
+        rootLastWriteTime(o.rootLastWriteTime),
         usedByDirRefresh(o.usedByDirRefresh.load(std::memory_order_relaxed))
   {}
 };
@@ -797,7 +866,9 @@ SRWLOCK g_preScanSrwLock = SRWLOCK_INIT;
 std::unordered_map<std::wstring, PreScannedEntry> g_mo2PreScannedMods;
 std::atomic<bool> g_mo2PreScanReady{false};
 std::atomic<bool> g_mo2PreScanConsumed{false};
-long long g_mo2PreScanBgMs = 0;
+std::atomic<bool> g_mo2PreScanInvalidated{false};
+std::uint64_t g_mo2PreScanCompletedAtMs = 0;
+long long g_mo2PreScanBgMs              = 0;
 
 std::uintptr_t g_mo2FastDirBase = 0;
 bool g_mo2FastDirInstalled      = false;
@@ -807,30 +878,45 @@ std::atomic<std::uint64_t> g_mo2FastDirMisses{0};
 std::atomic<std::uint64_t> g_mo2FastDirChecks{0};
 std::atomic<std::uint64_t> g_mo2FastDirMismatches{0};
 
-bool containsIniTweaksCI(const char* buf, DWORD len) noexcept
+bool containsAsciiTokenCI(const char* buf, DWORD len, const char* pat,
+                          DWORD patLen) noexcept
 {
-  static constexpr char kPat[10] = {'i', 'n', 'i', ' ', 't', 'w', 'e', 'a', 'k', 's'};
-  if (len < 10)
+  if (len < patLen || patLen == 0) {
     return false;
-  const DWORD limit = len - 10;
+  }
+  const DWORD limit = len - patLen;
   for (DWORD i = 0; i <= limit; ++i) {
     unsigned char c0 = static_cast<unsigned char>(buf[i]);
-    if (c0 == 'i' || c0 == 'I') {
-      bool ok = true;
-      for (DWORD j = 1; j < 10; ++j) {
-        unsigned char c = static_cast<unsigned char>(buf[i + j]);
-        if (c >= 'A' && c <= 'Z')
-          c = static_cast<unsigned char>(c + ('a' - 'A'));
-        if (static_cast<char>(c) != kPat[j]) {
-          ok = false;
-          break;
-        }
+    if (c0 >= 'A' && c0 <= 'Z') {
+      c0 = static_cast<unsigned char>(c0 + ('a' - 'A'));
+    }
+    if (static_cast<char>(c0) != pat[0]) {
+      continue;
+    }
+    bool ok = true;
+    for (DWORD j = 1; j < patLen; ++j) {
+      unsigned char c = static_cast<unsigned char>(buf[i + j]);
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<unsigned char>(c + ('a' - 'A'));
       }
-      if (ok)
-        return true;
+      if (static_cast<char>(c) != pat[j]) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      return true;
     }
   }
   return false;
+}
+
+bool containsIniTweaksCI(const char* buf, DWORD len) noexcept
+{
+  // Qt6 QSettings escapes spaces in group names as %20 -> [INI%20Tweaks].
+  // Match both literal "ini tweaks" and QSettings-escaped "ini%20tweaks".
+  return containsAsciiTokenCI(buf, len, "ini%20tweaks", 12) ||
+         containsAsciiTokenCI(buf, len, "ini tweaks", 10);
 }
 
 void runMo2BackgroundPreScan(std::wstring modsDir, std::vector<std::wstring> modNames)
@@ -848,9 +934,16 @@ void runMo2BackgroundPreScan(std::wstring modsDir, std::vector<std::wstring> mod
   if (modNames.empty())
     return;
 
+  struct LocalScannedMod
+  {
+    std::wstring key;
+    std::wstring origPathW;
+    std::uint64_t rootMtime = 0;
+    ScannedRoot scanned;
+  };
   const std::vector<std::string> emptySkips;
   constexpr std::size_t kThreads = 4;
-  std::vector<std::vector<std::pair<std::wstring, ScannedRoot>>> localMaps(kThreads);
+  std::vector<std::vector<LocalScannedMod>> localMaps(kThreads);
   std::atomic<std::size_t> nextIdx{0};
 
   auto worker = [&](std::size_t tid) {
@@ -869,16 +962,17 @@ void runMo2BackgroundPreScan(std::wstring modsDir, std::vector<std::wstring> mod
       modPath.push_back(L'\\');
       modPath.append(modNames[idx]);
 
+      const std::uint64_t rootMtime = queryDirLastWriteTime(modPath);
       ScannedRoot sr;
-      sr.valid       = true;
       sr.fromPreScan = true;
       std::string srcPrefixU8 =
           wideToUtf8Fast(modPath.c_str(), static_cast<int>(modPath.size()));
       srcPrefixU8.push_back('\\');
-      scanDirectoryTree(modPath, srcPrefixU8, emptySkips, emptySkips,
-                        shouldAddToInverseTreeLocal, sr.root, sr.nodeCount,
-                        sr.stringBytes);
-      out.emplace_back(normalizeLowerPathW(modPath), std::move(sr));
+      sr.valid = scanDirectoryTree(modPath, srcPrefixU8, emptySkips, emptySkips,
+                                   shouldAddToInverseTreeLocal, sr.root, sr.nodeCount,
+                                   sr.stringBytes);
+      out.push_back(LocalScannedMod{normalizeLowerPathW(modPath), std::move(modPath),
+                                    rootMtime, std::move(sr)});
     }
   };
 
@@ -897,15 +991,18 @@ void runMo2BackgroundPreScan(std::wstring modsDir, std::vector<std::wstring> mod
   std::unordered_map<std::wstring, PreScannedEntry> combined;
   combined.reserve(modNames.size() + 64);
   for (auto& vec : localMaps) {
-    for (auto& kv : vec) {
+    for (auto& item : vec) {
       PreScannedEntry ent;
-      ent.scanned = std::move(kv.second);
-      combined.emplace(std::move(kv.first), std::move(ent));
+      ent.scanned           = std::move(item.scanned);
+      ent.origPathW         = std::move(item.origPathW);
+      ent.rootLastWriteTime = item.rootMtime;
+      combined.emplace(std::move(item.key), std::move(ent));
     }
   }
   const auto t1 = std::chrono::steady_clock::now();
   ::AcquireSRWLockExclusive(&g_preScanSrwLock);
-  g_mo2PreScannedMods = std::move(combined);
+  g_mo2PreScannedMods       = std::move(combined);
+  g_mo2PreScanCompletedAtMs = ::GetTickCount64();
   g_mo2PreScanBgMs =
       std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0).count();
   g_mo2PreScanReady.store(true, std::memory_order_release);
@@ -1107,8 +1204,11 @@ void installMo2FastMeta(const std::uint8_t* base, std::size_t imgSz,
   if (std::memcmp(base + kRvaIniTweaks, kExpIniTweaks, sizeof(kExpIniTweaks)) != 0) {
     return;
   }
+  if (!pinSelfModuleOnce()) {
+    return;
+  }
   auto* tramp = static_cast<std::uint8_t*>(
-      ::VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+      ::VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
   if (!tramp)
     return;
   std::memcpy(tramp, base + kRvaIniTweaks, 14);
@@ -1117,6 +1217,11 @@ void installMo2FastMeta(const std::uint8_t* base, std::size_t imgSz,
   std::memset(tramp + 16, 0, 4);
   const auto retAddr = reinterpret_cast<std::uintptr_t>(base + kRvaIniTweaks + 14);
   std::memcpy(tramp + 20, &retAddr, 8);
+  DWORD trampOldProt = 0;
+  if (!::VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &trampOldProt)) {
+    ::VirtualFree(tramp, 0, MEM_RELEASE);
+    return;
+  }
   ::FlushInstructionCache(::GetCurrentProcess(), tramp, 28);
   o_Mo2IniTweaks = reinterpret_cast<Mo2IniTweaksFn>(tramp);
 
@@ -1413,6 +1518,7 @@ void __fastcall FastMo2ForEachEntry(void* ctx, void* handlesVec, void* buffersVe
               fastD.xorHash != diskD.xorHash) {
             g_mo2FastDirMismatches.fetch_add(1, std::memory_order_relaxed);
             g_mo2FastDirActive.store(false, std::memory_order_release);
+            g_mo2PreScanInvalidated.store(true, std::memory_order_release);
             parityOk = false;
           }
         }
@@ -1445,8 +1551,11 @@ void installMo2FastDirRefresh(const std::uint8_t* base, std::size_t imgSz) noexc
   if (std::memcmp(base + kRva, kExp, sizeof(kExp)) != 0) {
     return;
   }
+  if (!pinSelfModuleOnce()) {
+    return;
+  }
   auto* tramp = static_cast<std::uint8_t*>(
-      ::VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+      ::VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
   if (!tramp)
     return;
   std::memcpy(tramp, base + kRva, 18);
@@ -1455,6 +1564,11 @@ void installMo2FastDirRefresh(const std::uint8_t* base, std::size_t imgSz) noexc
   std::memset(tramp + 20, 0, 4);
   const auto retAddr = reinterpret_cast<std::uintptr_t>(base + kRva + 18);
   std::memcpy(tramp + 24, &retAddr, 8);
+  DWORD trampOldProt = 0;
+  if (!::VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &trampOldProt)) {
+    ::VirtualFree(tramp, 0, MEM_RELEASE);
+    return;
+  }
   ::FlushInstructionCache(::GetCurrentProcess(), tramp, 32);
   o_Mo2ForEachEntry = reinterpret_cast<Mo2ForEachEntryFn>(tramp);
 
@@ -1501,9 +1615,13 @@ void installMo2PollYield() noexcept
     return;
   }
 
-  const auto* base  = reinterpret_cast<const std::uint8_t*>(exe);
-  std::size_t imgSz = 0;
-  if (!getPeImageSize(base, imgSz) || imgSz < 0xA0000) {
+  const auto* base                     = reinterpret_cast<const std::uint8_t*>(exe);
+  std::size_t imgSz                    = 0;
+  std::uint32_t timeDateStamp          = 0;
+  constexpr std::uint32_t kMo252Stamp  = 0x66af392bu;
+  constexpr std::size_t kMo252ImgSize  = 0x4d0000u;
+  if (!getPeIdentity(base, imgSz, timeDateStamp) || timeDateStamp != kMo252Stamp ||
+      imgSz != kMo252ImgSize) {
     return;
   }
 
@@ -1520,6 +1638,10 @@ void installMo2PollYield() noexcept
       std::memcmp(base + 0x60BEB, kCall1, sizeof(kCall1)) != 0 ||
       std::memcmp(base + 0x60CC2, kCall2, sizeof(kCall2)) != 0 ||
       std::memcmp(base + 0x9F58F, kCall3, sizeof(kCall3)) != 0) {
+    return;
+  }
+
+  if (!pinSelfModuleOnce()) {
     return;
   }
 
@@ -1574,16 +1696,39 @@ void takePreScannedMods(
     ::WaitForSingleObject(g_mo2PreScanDoneEvent, 15000);
   }
   std::unordered_map<std::wstring, PreScannedEntry> local;
+  std::uint64_t completedAtMs = 0;
   ::AcquireSRWLockExclusive(&g_preScanSrwLock);
   g_mo2PreScanConsumed.store(true, std::memory_order_release);
   g_mo2PreScanReady.store(false, std::memory_order_release);
   local.swap(g_mo2PreScannedMods);
-  outBgMs = g_mo2PreScanBgMs;
+  completedAtMs = g_mo2PreScanCompletedAtMs;
+  outBgMs       = g_mo2PreScanBgMs;
   ::ReleaseSRWLockExclusive(&g_preScanSrwLock);
+
+  // Freshness gate: if a parity mismatch occurred or more than 15 seconds elapsed since
+  // startup pre-scan completed (e.g. user modified/hid/reinstalled mods before launch),
+  // discard the startup snapshot so flushPendingLinks() scans live disk state.
+  constexpr std::uint64_t kMaxPreScanAgeMs = 15000;
+  const std::uint64_t nowMs                = ::GetTickCount64();
+  if (g_mo2PreScanInvalidated.load(std::memory_order_acquire) || completedAtMs == 0 ||
+      (nowMs >= completedAtMs && (nowMs - completedAtMs) > kMaxPreScanAgeMs)) {
+    return;
+  }
 
   out.reserve(local.size());
   for (auto& kv : local) {
-    out.emplace(kv.first, std::move(kv.second.scanned));
+    auto& ent = kv.second;
+    if (!ent.scanned.valid) {
+      continue;
+    }
+    // Verify each mod root directory's LastWriteTime is unchanged since pre-scan.
+    if (ent.rootLastWriteTime != 0 && !ent.origPathW.empty()) {
+      const std::uint64_t curMtime = queryDirLastWriteTime(ent.origPathW);
+      if (curMtime == 0 || curMtime != ent.rootLastWriteTime) {
+        continue;
+      }
+    }
+    out.emplace(kv.first, std::move(ent.scanned));
   }
 }
 
