@@ -1,3 +1,5 @@
+// Modified by FastUSVFS contributors (2026): fast canonicalization, cached stat seqlock,
+// and write-locked mapping removal.
 #pragma once
 
 #include "fast_runtime.h"
@@ -199,7 +201,7 @@ public:
     notifyPathMutated(context.get(), m_RealPathUtf8, m_FileName, true, true);
   }
 
-  void removeMapping(const HookContext::ConstPtr& readContext, bool directory = false)
+  void removeMapping(const HookContext::Ptr& writeContext, bool directory = false)
   {
     bool addToDelete     = false;
     bool dontAddToDelete = false;
@@ -214,7 +216,7 @@ public:
           [&](const RedirectionTree::NodePtrT& node) {
             visitor(node);
           };
-      readContext->redirectionTable()->visitPath(m_RealPath, visitorWrapper);
+      writeContext->redirectionTable()->visitPath(m_RealPath, visitorWrapper);
       if (visitor.target.get())
         found = true;
     }
@@ -222,9 +224,10 @@ public:
       addToDelete = true;
 
     if (wasRerouted()) {
-      if (m_FileNode.get())
+      if (m_FileNode.get()) {
         m_FileNode->removeFromTree();
-      else
+        writeContext->redirectionTable().bumpStructureEpoch();
+      } else
         spdlog::get("usvfs")->warn("Node not removed: {}",
                                    shared::string_cast<std::string>(m_FileName));
 
@@ -259,7 +262,7 @@ public:
       m_FileNode->mutableData().stat.invalidate();
     }
     StatDirtyCache::instance().markDirtyW(m_RealPath.c_str());
-    notifyPathMutated(readContext.get(), m_RealPathUtf8, m_FileName, wasRerouted(),
+    notifyPathMutated(writeContext.get(), m_RealPathUtf8, m_FileName, wasRerouted(),
                       true);
   }
 
@@ -478,8 +481,11 @@ public:
             result.m_Buffer = result.m_FileNode->path().wstring();
           }
           if (!inverse && !isStatCacheDisabled() &&
-              result.m_FileNode->data().stat.isValid()) {
-            result.m_CachedStat = result.m_FileNode->data().stat;
+              context->redirectionTable().physicalWriteStatEpoch() == 0) {
+            CachedFileStat snap{};
+            if (result.m_FileNode->data().stat.tryRead(snap)) {
+              result.m_CachedStat = snap;
+            }
           }
           found = true;
         }

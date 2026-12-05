@@ -2,6 +2,7 @@
 Userspace Virtual Filesystem
 
 Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+Modified by FastUSVFS contributors (2026): intrusive NodePtrT, SortedNodeVec, ASCII CILess, findNodeView.
 
 This file is part of usvfs.
 
@@ -393,6 +394,11 @@ public:
         : m_Vec(NodeEntryAllocatorT(alloc.get_segment_manager())), m_BulkData(nullptr),
           m_BulkSize(0), m_BulkCap(0)
     {}
+
+    SortedNodeVec(const SortedNodeVec&)            = delete;
+    SortedNodeVec& operator=(const SortedNodeVec&) = delete;
+    SortedNodeVec(SortedNodeVec&&)                 = delete;
+    SortedNodeVec& operator=(SortedNodeVec&&)      = delete;
 
     ~SortedNodeVec() { clear(); }
 

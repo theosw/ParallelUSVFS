@@ -2,6 +2,7 @@
 Userspace Virtual Filesystem
 
 Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+Modified by FastUSVFS contributors (2026): ShmStr linkTarget and seqlock-guarded CachedFileStat.
 
 This file is part of usvfs.
 
@@ -35,6 +36,7 @@ namespace shared
 
 struct CachedFileStat
 {
+  // valid state machine: 0 = invalid, 1 = valid, 2 = updating (seqlock writer active)
   std::uint64_t creationTime   = 0;
   std::uint64_t lastAccessTime = 0;
   std::uint64_t lastWriteTime  = 0;
@@ -45,28 +47,57 @@ struct CachedFileStat
   CachedFileStat() noexcept = default;
 
   CachedFileStat(const CachedFileStat& o) noexcept
-      : creationTime(o.creationTime), lastAccessTime(o.lastAccessTime),
-        lastWriteTime(o.lastWriteTime), endOfFile(o.endOfFile),
-        attributes(o.attributes), valid(o.valid.load(std::memory_order_acquire))
-  {}
+  {
+    (void)o.tryRead(*this);
+  }
 
   CachedFileStat& operator=(const CachedFileStat& o) noexcept
   {
     if (this != &o) {
-      valid.store(0u, std::memory_order_release);
-      creationTime   = o.creationTime;
-      lastAccessTime = o.lastAccessTime;
-      lastWriteTime  = o.lastWriteTime;
-      endOfFile      = o.endOfFile;
-      attributes     = o.attributes;
-      valid.store(o.valid.load(std::memory_order_acquire), std::memory_order_release);
+      CachedFileStat tmp;
+      const bool ok = o.tryRead(tmp);
+      valid.store(2u, std::memory_order_release);
+      std::atomic_thread_fence(std::memory_order_release);
+      creationTime   = tmp.creationTime;
+      lastAccessTime = tmp.lastAccessTime;
+      lastWriteTime  = tmp.lastWriteTime;
+      endOfFile      = tmp.endOfFile;
+      attributes     = tmp.attributes;
+      valid.store(ok ? 1u : 0u, std::memory_order_release);
     }
     return *this;
   }
 
+  bool tryRead(CachedFileStat& out) const noexcept
+  {
+    const std::uint32_t v1 = valid.load(std::memory_order_acquire);
+    if (v1 != 1u) {
+      out.valid.store(0u, std::memory_order_relaxed);
+      return false;
+    }
+    const std::uint64_t c = creationTime;
+    const std::uint64_t a = lastAccessTime;
+    const std::uint64_t w = lastWriteTime;
+    const std::uint64_t e = endOfFile;
+    const std::uint32_t t = attributes;
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const std::uint32_t v2 = valid.load(std::memory_order_acquire);
+    if (v2 != 1u) {
+      out.valid.store(0u, std::memory_order_relaxed);
+      return false;
+    }
+    out.creationTime   = c;
+    out.lastAccessTime = a;
+    out.lastWriteTime  = w;
+    out.endOfFile      = e;
+    out.attributes     = t;
+    out.valid.store(1u, std::memory_order_release);
+    return true;
+  }
+
   bool isValid() const noexcept
   {
-    return valid.load(std::memory_order_acquire) != 0;
+    return valid.load(std::memory_order_acquire) == 1u;
   }
 
   void setValid(bool v) noexcept

@@ -1,3 +1,5 @@
+// Modified by FastUSVFS contributors (2026): cached stat hooks, FastIniCache,
+// write-locked removeMapping, and cross-process cache invalidation.
 #include "kernel32.h"
 
 #include "../hookcallcontext.h"
@@ -640,7 +642,7 @@ BOOL WINAPI usvfs::hook_DeleteFileW(LPCWSTR lpFileName)
   POST_REALCALL
 
   if (res) {
-    auto ctx = READ_CONTEXT();
+    auto ctx = WRITE_CONTEXT();
     reroute.removeMapping(ctx);
     StatDirtyCache::instance().markDirtyW(path.c_str());
     notifyPathMutated(ctx.get(), reroute.realPathUtf8(), reroute.fileName(),
@@ -763,8 +765,8 @@ BOOL WINAPI usvfs::hook_MoveFileW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileN
 
     if (res) {
       readReroute.removeMapping(
-          READ_CONTEXT(), isDirectory);  // Updating the rerouteCreate to check deleted
-                                         // file entries should make this okay
+          WRITE_CONTEXT(), isDirectory);  // Updating the rerouteCreate to check deleted
+                                          // file entries should make this okay
 
       if (writeReroute.newReroute()) {
         if (isDirectory)
@@ -775,7 +777,7 @@ BOOL WINAPI usvfs::hook_MoveFileW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFileN
       }
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        writeReroute.wasRerouted(), true);
+                        false, true);
       if (lpNewFileName) {
         StatDirtyCache::instance().markDirtyW(lpNewFileName);
       }
@@ -902,8 +904,8 @@ BOOL WINAPI usvfs::hook_MoveFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFil
 
     if (res) {
       readReroute.removeMapping(
-          READ_CONTEXT(), isDirectory);  // Updating the rerouteCreate to check deleted
-                                         // file entries should make this okay
+          WRITE_CONTEXT(), isDirectory);  // Updating the rerouteCreate to check deleted
+                                          // file entries should make this okay
 
       if (writeReroute.newReroute()) {
         if (isDirectory)
@@ -914,7 +916,7 @@ BOOL WINAPI usvfs::hook_MoveFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFil
       }
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        writeReroute.wasRerouted(), true);
+                        false, true);
       if (lpNewFileName) {
         StatDirtyCache::instance().markDirtyW(lpNewFileName);
       }
@@ -1059,7 +1061,7 @@ BOOL WINAPI usvfs::hook_MoveFileWithProgressW(LPCWSTR lpExistingFileName,
       // it, but deleteFile can't be disabled since we are relying on it in case of
       // MOVEFILE_REPLACE_EXISTING for the destination file.
       readReroute.removeMapping(
-          READ_CONTEXT(),
+          WRITE_CONTEXT(),
           isDirectory);  // Updating the rerouteCreate to check deleted file entries
                          // should make this okay (not related to comments above)
 
@@ -1072,7 +1074,7 @@ BOOL WINAPI usvfs::hook_MoveFileWithProgressW(LPCWSTR lpExistingFileName,
       }
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        writeReroute.wasRerouted(), true);
+                        false, true);
       if (lpNewFileName) {
         StatDirtyCache::instance().markDirtyW(lpNewFileName);
       }
@@ -1133,7 +1135,7 @@ BOOL WINAPI usvfs::hook_CopyFileExW(LPCWSTR lpExistingFileName, LPCWSTR lpNewFil
     if (res) {
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        writeReroute.wasRerouted(), true);
+                        false, true);
       if (lpNewFileName) {
         StatDirtyCache::instance().markDirtyW(lpNewFileName);
       }
@@ -1330,7 +1332,7 @@ DLLEXPORT BOOL WINAPI usvfs::hook_RemoveDirectoryW(LPCWSTR lpPathName)
   POST_REALCALL
 
   if (res) {
-    auto ctx = READ_CONTEXT();
+    auto ctx = WRITE_CONTEXT();
     reroute.removeMapping(ctx, true);
     notifyPathMutated(ctx.get(), reroute.realPathUtf8(), lpPathName,
                       reroute.wasRerouted(), false);
@@ -1663,7 +1665,7 @@ HRESULT WINAPI usvfs::hook_CopyFile2(PCWSTR pwszExistingFileName,
     if (SUCCEEDED(res)) {
       auto ctx = READ_CONTEXT();
       notifyPathMutated(ctx.get(), writeReroute.realPathUtf8(), writeReroute.fileName(),
-                        writeReroute.wasRerouted(), true);
+                        false, true);
       if (pwszNewFileName) {
         StatDirtyCache::instance().markDirtyW(pwszNewFileName);
       }
@@ -1700,11 +1702,8 @@ DWORD WINAPI usvfs::hook_GetPrivateProfileStringA(LPCSTR lpAppName, LPCSTR lpKey
     return res;
   }
 
-  const bool hasPathSep =
-      lpFileName && (std::strchr(lpFileName, '\\') || std::strchr(lpFileName, '/') ||
-                     std::strchr(lpFileName, ':'));
-  if (hasPathSep && lpAppName && lpKeyName && lpReturnedString && nSize > 0 &&
-      !isFastRuntimeDisabled()) {
+  if (FastIniCache::isAbsDrivePathA(lpFileName) && lpAppName && lpKeyName &&
+      lpReturnedString && nSize > 0 && !isFastRuntimeDisabled()) {
     const std::wstring fileW = ush::string_cast<std::wstring>(lpFileName);
     std::wstring reroutedW;
     {
@@ -1720,6 +1719,7 @@ DWORD WINAPI usvfs::hook_GetPrivateProfileStringA(LPCSTR lpAppName, LPCSTR lpKey
     DWORD cachedLen = 0;
     if (FastIniCache::instance().queryA(reroutedW, lpAppName, lpKeyName, lpDefault,
                                         lpReturnedString, nSize, cachedLen)) {
+      callContext.updateLastError();
       return cachedLen;
     }
   }
@@ -1764,11 +1764,8 @@ DWORD WINAPI usvfs::hook_GetPrivateProfileStringW(LPCWSTR lpAppName, LPCWSTR lpK
     return res;
   }
 
-  const bool hasPathSep =
-      lpFileName && (::wcschr(lpFileName, L'\\') || ::wcschr(lpFileName, L'/') ||
-                     ::wcschr(lpFileName, L':'));
-  if (hasPathSep && lpAppName && lpKeyName && lpReturnedString && nSize > 0 &&
-      !isFastRuntimeDisabled()) {
+  if (FastIniCache::isAbsDrivePathW(lpFileName) && lpAppName && lpKeyName &&
+      lpReturnedString && nSize > 0 && !isFastRuntimeDisabled()) {
     const std::wstring fileW(lpFileName);
     std::wstring reroutedW;
     {
@@ -1784,6 +1781,7 @@ DWORD WINAPI usvfs::hook_GetPrivateProfileStringW(LPCWSTR lpAppName, LPCWSTR lpK
     DWORD cachedLen = 0;
     if (FastIniCache::instance().queryW(reroutedW, lpAppName, lpKeyName, lpDefault,
                                         lpReturnedString, nSize, cachedLen)) {
+      callContext.updateLastError();
       return cachedLen;
     }
   }

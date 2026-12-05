@@ -192,21 +192,63 @@ struct ScannedRoot
   std::size_t stringBytes = 0;
 };
 
+struct DirFileId
+{
+  DWORD volumeSerial = 0;
+  DWORD fileIndexHi  = 0;
+  DWORD fileIndexLo  = 0;
+
+  bool operator==(const DirFileId& o) const noexcept
+  {
+    return volumeSerial == o.volumeSerial && fileIndexHi == o.fileIndexHi &&
+           fileIndexLo == o.fileIndexLo;
+  }
+};
+
+inline bool queryDirFileId(const std::wstring& dirPathW, DirFileId& out) noexcept
+{
+  std::wstring openPath;
+  const wchar_t* pathPtr = dirPathW.c_str();
+  if (dirPathW.size() >= MAX_PATH &&
+      !usvfs::shared::startswith(dirPathW.c_str(), LR"(\\?\)")) {
+    openPath.reserve(dirPathW.size() + 4);
+    openPath.append(LR"(\\?\)");
+    openPath.append(dirPathW);
+    pathPtr = openPath.c_str();
+  }
+  HANDLE h = ::CreateFileW(pathPtr, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  BY_HANDLE_FILE_INFORMATION bhfi{};
+  const bool ok = ::GetFileInformationByHandle(h, &bhfi) != 0;
+  ::CloseHandle(h);
+  if (!ok) {
+    return false;
+  }
+  out.volumeSerial = bhfi.dwVolumeSerialNumber;
+  out.fileIndexHi  = bhfi.nFileIndexHigh;
+  out.fileIndexLo  = bhfi.nFileIndexLow;
+  return true;
+}
+
 template <typename InversePred>
-inline void scanDirectoryTree(const std::wstring& dirPathW,
-                              const std::string& dirPrefixU8,
-                              const std::vector<std::string>& skipDirs,
-                              const std::vector<std::string>& skipSuffixes,
-                              InversePred&& isInverseFile, ScannedDir& out,
-                              std::size_t& nodeCount, std::size_t& stringBytes,
-                              int depth = 0)
+inline bool scanDirectoryTreeImpl(const std::wstring& dirPathW,
+                                  const std::string& dirPrefixU8,
+                                  const std::vector<std::string>& skipDirs,
+                                  const std::vector<std::string>& skipSuffixes,
+                                  InversePred&& isInverseFile, ScannedDir& out,
+                                  std::size_t& nodeCount, std::size_t& stringBytes,
+                                  std::vector<DirFileId>& ancestorReparseIds, int depth)
 {
   constexpr int kMaxScanDepth = 64;
   out.sourcePrefixU8          = dirPrefixU8;
   ++nodeCount;
   stringBytes += out.nameU8.size() + dirPrefixU8.size();
   if (depth >= kMaxScanDepth) {
-    return;
+    return true;
   }
 
   std::wstring pattern;
@@ -224,9 +266,14 @@ inline void scanDirectoryTree(const std::wstring& dirPathW,
                                 FindExSearchNameMatch, nullptr,
                                 FIND_FIRST_EX_LARGE_FETCH);
   if (h == INVALID_HANDLE_VALUE) {
-    return;
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_FILE_NOT_FOUND) {
+      return true;
+    }
+    return depth > 0;
   }
 
+  bool ok = true;
   do {
     const wchar_t* fn = fd.cFileName;
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
@@ -237,14 +284,34 @@ inline void scanDirectoryTree(const std::wstring& dirPathW,
       if (skipDirFast(nameU8, skipDirs)) {
         continue;
       }
-      ScannedDir sub;
-      sub.nameU8 = std::move(nameU8);
-      sub.stat   = makeCachedFileStat(fd);
       std::wstring subPathW;
       subPathW.reserve(dirPathW.size() + 1 + ::wcslen(fn));
       subPathW.append(dirPathW);
       subPathW.push_back(L'\\');
       subPathW.append(fn);
+
+      bool pushedReparseId = false;
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        DirFileId id{};
+        if (queryDirFileId(subPathW, id)) {
+          bool cycle = false;
+          for (const auto& anc : ancestorReparseIds) {
+            if (anc == id) {
+              cycle = true;
+              break;
+            }
+          }
+          if (cycle) {
+            continue;
+          }
+          ancestorReparseIds.push_back(id);
+          pushedReparseId = true;
+        }
+      }
+
+      ScannedDir sub;
+      sub.nameU8 = std::move(nameU8);
+      sub.stat   = makeCachedFileStat(fd);
 
       std::string subPrefixU8;
       subPrefixU8.reserve(dirPrefixU8.size() + sub.nameU8.size() + 1);
@@ -252,8 +319,14 @@ inline void scanDirectoryTree(const std::wstring& dirPathW,
       subPrefixU8.append(sub.nameU8);
       subPrefixU8.push_back('\\');
 
-      scanDirectoryTree(subPathW, subPrefixU8, skipDirs, skipSuffixes, isInverseFile,
-                        sub, nodeCount, stringBytes, depth + 1);
+      if (!scanDirectoryTreeImpl(subPathW, subPrefixU8, skipDirs, skipSuffixes,
+                                 isInverseFile, sub, nodeCount, stringBytes,
+                                 ancestorReparseIds, depth + 1)) {
+        ok = false;
+      }
+      if (pushedReparseId) {
+        ancestorReparseIds.pop_back();
+      }
       if (sub.hasInverseFiles) {
         out.hasInverseFiles = true;
       }
@@ -272,7 +345,26 @@ inline void scanDirectoryTree(const std::wstring& dirPathW,
     }
   } while (::FindNextFileW(h, &fd));
 
+  if (::GetLastError() != ERROR_NO_MORE_FILES) {
+    ok = false;
+  }
   ::FindClose(h);
+  return ok;
+}
+
+template <typename InversePred>
+inline bool scanDirectoryTree(const std::wstring& dirPathW,
+                              const std::string& dirPrefixU8,
+                              const std::vector<std::string>& skipDirs,
+                              const std::vector<std::string>& skipSuffixes,
+                              InversePred&& isInverseFile, ScannedDir& out,
+                              std::size_t& nodeCount, std::size_t& stringBytes,
+                              int depth = 0)
+{
+  std::vector<DirFileId> ancestorReparseIds;
+  return scanDirectoryTreeImpl(dirPathW, dirPrefixU8, skipDirs, skipSuffixes,
+                               std::forward<InversePred>(isInverseFile), out, nodeCount,
+                               stringBytes, ancestorReparseIds, depth);
 }
 
 }  // namespace usvfs::bulk

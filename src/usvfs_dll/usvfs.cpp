@@ -2,6 +2,8 @@
 Userspace Virtual Filesystem
 
 Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+Modified by FastUSVFS contributors (2026): deferred parallel bulk linking, sharded
+merge/sort, 3-slab SHM emission, and safe clear/teardown.
 
 This file is part of usvfs.
 
@@ -982,9 +984,29 @@ struct MergedChild
 
 struct MergedDir
 {
+  struct ExtraInverse
+  {
+    const std::string* srcPrefix = nullptr;
+    std::string_view targetName;
+  };
+
   std::unordered_map<std::string_view, MergedChild, FastCIHash, FastCIEq> map;
   std::vector<MergedChild*> sorted;
+  std::vector<ExtraInverse> extraInverse;
   bool hasInverseFiles = false;
+};
+
+struct ThreadJoinGuard
+{
+  std::vector<std::thread>& threads;
+  ~ThreadJoinGuard()
+  {
+    for (auto& th : threads) {
+      if (th.joinable()) {
+        th.join();
+      }
+    }
+  }
 };
 
 void mergeScannedDir(MergedDir& dst, const ScannedDir& src,
@@ -1006,6 +1028,9 @@ void mergeScannedDir(MergedDir& dst, const ScannedDir& src,
     MergedChild& c      = it->second;
     if (inserted) {
       c.name = nv;
+    } else if (c.isInverse && c.srcPrefix) {
+      dst.extraInverse.push_back({c.srcPrefix, c.targetName});
+      dst.hasInverseFiles = true;
     }
     // Exact addDirectFile(..., overwrite=true) semantics: keeps first map key case,
     // overwrites target (with winning file's exact case), stat, and flags.
@@ -1033,9 +1058,15 @@ void mergeScannedDir(MergedDir& dst, const ScannedDir& src,
       c.sub          = std::make_unique<MergedDir>();
     } else {
       if (overwriteDir) {
+        if (c.isInverse && c.srcPrefix) {
+          dst.extraInverse.push_back({c.srcPrefix, c.targetName});
+          dst.hasInverseFiles = true;
+        }
         c.srcPrefix    = &sub.sourcePrefixU8;
         c.flags        = static_cast<usvfs::shared::TreeFlags>(dirFlags | ush::FLAG_DIRECTORY);
         c.stat         = sub.stat;
+        c.isDir        = true;
+        c.isInverse    = false;
         c.overwriteDir = true;
       }
       if (!c.sub) {
@@ -1161,6 +1192,17 @@ void emitMergedDirToShm(usvfs::RedirectionTreeContainer& table,
       }
     }
   }
+  for (const auto& ex : dir.extraInverse) {
+    if (ex.srcPrefix) {
+      tmpTarget.clear();
+      tmpTarget.append(*ex.srcPrefix);
+      tmpTarget.append(ex.targetName);
+      invTable.addFile(
+          bfs::path(tmpTarget),
+          usvfs::RedirectionDataLocal(destPrefixU8 + std::string(ex.targetName)),
+          true);
+    }
+  }
 }
 
 struct AsyncFreeBag
@@ -1225,6 +1267,10 @@ static void flushPendingLinks()
     ops.swap(g_pendingLinks);
   }
   if (!context) {
+    if (auto log = spdlog::get("usvfs")) {
+      log->warn("flushPendingLinks dropped {} pending link(s): hook context is null",
+                ops.size());
+    }
     return;
   }
 
@@ -1255,14 +1301,17 @@ static void flushPendingLinks()
         const std::size_t idx = dirIndices[slot];
         const auto& op        = ops[idx];
         ScannedRoot sr;
-        sr.valid = true;
-        std::string srcPrefixU8 =
-            wideToUtf8Fast(op.source.c_str(), static_cast<int>(op.source.size()));
-        srcPrefixU8.push_back('\\');
-        scanDirectoryTree(
-            op.source, srcPrefixU8, skipDirs, skipSuffixes,
-            [](std::string_view name) { return shouldAddToInverseTree(name); }, sr.root,
-            sr.nodeCount, sr.stringBytes);
+        try {
+          std::string srcPrefixU8 =
+              wideToUtf8Fast(op.source.c_str(), static_cast<int>(op.source.size()));
+          srcPrefixU8.push_back('\\');
+          sr.valid = scanDirectoryTree(
+              op.source, srcPrefixU8, skipDirs, skipSuffixes,
+              [](std::string_view name) { return shouldAddToInverseTree(name); }, sr.root,
+              sr.nodeCount, sr.stringBytes);
+        } catch (...) {
+          sr.valid = false;
+        }
         scanned[idx] = std::move(sr);
       }
     };
@@ -1272,11 +1321,9 @@ static void flushPendingLinks()
     } else {
       std::vector<std::thread> threads;
       threads.reserve(numThreads);
+      ThreadJoinGuard joinGuard{threads};
       for (std::size_t t = 0; t < numThreads; ++t) {
         threads.emplace_back(worker);
-      }
-      for (auto& th : threads) {
-        th.join();
       }
     }
   }
@@ -1363,8 +1410,12 @@ static void flushPendingLinks()
             merged.hasInverseFiles = true;
           auto [it, inserted] = merged.map.try_emplace(nv);
           MergedChild& c      = it->second;
-          if (inserted)
+          if (inserted) {
             c.name = nv;
+          } else if (c.isInverse && c.srcPrefix) {
+            merged.extraInverse.push_back({c.srcPrefix, c.targetName});
+            merged.hasInverseFiles = true;
+          }
           c.targetName = nv;
           c.srcPrefix  = &srj.root.sourcePrefixU8;
           c.flags      = 0;
@@ -1388,9 +1439,15 @@ static void flushPendingLinks()
             c.sub          = std::make_unique<MergedDir>();
           } else {
             if (owj) {
+              if (c.isInverse && c.srcPrefix) {
+                merged.extraInverse.push_back({c.srcPrefix, c.targetName});
+                merged.hasInverseFiles = true;
+              }
               c.srcPrefix    = &sub.sourcePrefixU8;
               c.flags        = static_cast<usvfs::shared::TreeFlags>(dfj | ush::FLAG_DIRECTORY);
               c.stat         = sub.stat;
+              c.isDir        = true;
+              c.isInverse    = false;
               c.overwriteDir = true;
             }
             if (!c.sub)
@@ -1427,8 +1484,12 @@ static void flushPendingLinks()
                   topDst->hasInverseFiles = true;
                 auto [it, inserted] = topDst->map.try_emplace(nv);
                 MergedChild& c      = it->second;
-                if (inserted)
+                if (inserted) {
                   c.name = nv;
+                } else if (c.isInverse && c.srcPrefix) {
+                  topDst->extraInverse.push_back({c.srcPrefix, c.targetName});
+                  topDst->hasInverseFiles = true;
+                }
                 c.targetName = nv;
                 c.srcPrefix  = &s.src->sourcePrefixU8;
                 c.flags      = 0;
@@ -1452,9 +1513,15 @@ static void flushPendingLinks()
                   c.sub          = std::make_unique<MergedDir>();
                 } else {
                   if (s.overwriteDir) {
+                    if (c.isInverse && c.srcPrefix) {
+                      topDst->extraInverse.push_back({c.srcPrefix, c.targetName});
+                      topDst->hasInverseFiles = true;
+                    }
                     c.srcPrefix    = &sub.sourcePrefixU8;
                     c.flags        = static_cast<usvfs::shared::TreeFlags>(s.dirFlags | ush::FLAG_DIRECTORY);
                     c.stat         = sub.stat;
+                    c.isDir        = true;
+                    c.isInverse    = false;
                     c.overwriteDir = true;
                   }
                   if (!c.sub)
@@ -1496,10 +1563,9 @@ static void flushPendingLinks()
         } else {
           std::vector<std::thread> wth;
           wth.reserve(nWorkers);
+          ThreadJoinGuard mergeJoinGuard{wth};
           for (std::size_t t = 0; t < nWorkers; ++t)
             wth.emplace_back(runJobs);
-          for (auto& th : wth)
-            th.join();
         }
 
         for (MergedDir* pd : shardedParents) {

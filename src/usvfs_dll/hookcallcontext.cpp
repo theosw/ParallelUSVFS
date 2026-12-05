@@ -2,6 +2,7 @@
 Userspace Virtual Filesystem
 
 Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+Modified by FastUSVFS contributors (2026): lock-free Win32 TLS bitmask hook stack.
 
 This file is part of usvfs.
 
@@ -28,29 +29,51 @@ namespace usvfs
 
 namespace
 {
-struct FastHookStack
+// Explicit Win32 TLS slot allocated at DLL load: safe on pre-existing threads when
+// injected mid-process (unlike implicit C++ thread_local), zero heap allocation, and
+// preserves GetLastError() across TlsGetValue/TlsSetValue.
+const DWORD s_hookStackSlot = ::TlsAlloc();
+
+inline std::uint32_t getHookMask() noexcept
 {
-  std::uint32_t activeMask = 0;
-
-  bool setGroup(MutExHookGroup group) noexcept
-  {
-    const std::uint32_t bit = 1u << static_cast<unsigned>(group);
-    constexpr std::uint32_t kAll =
-        1u << static_cast<unsigned>(MutExHookGroup::ALL_GROUPS);
-    if ((activeMask & (bit | kAll)) != 0) {
-      return false;
-    }
-    activeMask |= bit;
-    return true;
+  if (s_hookStackSlot == TLS_OUT_OF_INDEXES) {
+    return 0;
   }
+  const DWORD savedErr = ::GetLastError();
+  const auto val       = reinterpret_cast<std::uintptr_t>(::TlsGetValue(s_hookStackSlot));
+  ::SetLastError(savedErr);
+  return static_cast<std::uint32_t>(val);
+}
 
-  void unsetGroup(MutExHookGroup group) noexcept
-  {
-    activeMask &= ~(1u << static_cast<unsigned>(group));
+inline void setHookMask(std::uint32_t mask) noexcept
+{
+  if (s_hookStackSlot == TLS_OUT_OF_INDEXES) {
+    return;
   }
-};
+  const DWORD savedErr = ::GetLastError();
+  ::TlsSetValue(s_hookStackSlot,
+                reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(mask)));
+  ::SetLastError(savedErr);
+}
 
-thread_local FastHookStack t_hookStack;
+inline bool setHookGroup(MutExHookGroup group) noexcept
+{
+  const std::uint32_t bit = 1u << static_cast<unsigned>(group);
+  constexpr std::uint32_t kAll =
+      1u << static_cast<unsigned>(MutExHookGroup::ALL_GROUPS);
+  const std::uint32_t activeMask = getHookMask();
+  if ((activeMask & (bit | kAll)) != 0) {
+    return false;
+  }
+  setHookMask(activeMask | bit);
+  return true;
+}
+
+inline void unsetHookGroup(MutExHookGroup group) noexcept
+{
+  const std::uint32_t activeMask = getHookMask();
+  setHookMask(activeMask & ~(1u << static_cast<unsigned>(group)));
+}
 }  // namespace
 
 HookCallContext::HookCallContext() : m_Active(true), m_Group(MutExHookGroup::NO_GROUP)
@@ -59,7 +82,7 @@ HookCallContext::HookCallContext() : m_Active(true), m_Group(MutExHookGroup::NO_
 }
 
 HookCallContext::HookCallContext(MutExHookGroup group)
-    : m_Active(t_hookStack.setGroup(group)), m_Group(group)
+    : m_Active(setHookGroup(group)), m_Group(group)
 {
   updateLastError();
 }
@@ -67,7 +90,7 @@ HookCallContext::HookCallContext(MutExHookGroup group)
 HookCallContext::~HookCallContext()
 {
   if (m_Active && (m_Group != MutExHookGroup::NO_GROUP)) {
-    t_hookStack.unsetGroup(m_Group);
+    unsetHookGroup(m_Group);
   }
   SetLastError(m_LastError);
 }
@@ -89,13 +112,13 @@ bool HookCallContext::active() const
 
 FunctionGroupLock::FunctionGroupLock(MutExHookGroup group) : m_Group(group)
 {
-  m_Active = t_hookStack.setGroup(m_Group);
+  m_Active = setHookGroup(m_Group);
 }
 
 FunctionGroupLock::~FunctionGroupLock()
 {
   if (m_Active) {
-    t_hookStack.unsetGroup(m_Group);
+    unsetHookGroup(m_Group);
   }
 }
 

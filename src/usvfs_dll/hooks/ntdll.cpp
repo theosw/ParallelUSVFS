@@ -1,3 +1,5 @@
+// Modified by FastUSVFS contributors (2026): zero-alloc Nt fast path, cached stat
+// seqlock checks, PhysicalRootCache negative probes, and write invalidation.
 #include "ntdll.h"
 
 #include <boost/filesystem.hpp>
@@ -160,13 +162,17 @@ FastNtRerouteResult tryFastNtReroute(POBJECT_ATTRIBUTES ObjectAttributes,
         nodePathOwned = node->path().string();
         target        = nodePathOwned;
       }
-      if (!isStatCacheDisabled() && node->data().stat.isValid() &&
-          (!origEndsWithSlash ||
-           (node->data().stat.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) &&
+      if (!isStatCacheDisabled() &&
+          ctx->redirectionTable().physicalWriteStatEpoch() == 0 &&
           !StatDirtyCache::instance().isDirtyUtf8(lookupPath) &&
           !StatDirtyCache::instance().isDirtyUtf8(target)) {
-        st.stat    = node->data().stat;
-        st.hasStat = true;
+        CachedFileStat snap{};
+        if (node->data().stat.tryRead(snap) &&
+            (!origEndsWithSlash ||
+             (snap.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+          st.stat    = snap;
+          st.hasStat = true;
+        }
       }
       std::size_t outWlen = 0;
       if (!asciiTargetToNtWideStack(target, origEndsWithSlash, st.outWBuf,
@@ -745,6 +751,12 @@ NTSTATUS ntdll_mess_NtOpenFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
                        IoStatusBlock, ShareAccess, OpenOptions);
     POST_REALCALL
 
+    if (isWriteOpen) {
+      auto ctx = READ_CONTEXT();
+      notifyPathMutated(ctx.get(), redir.lookupPathUtf8,
+                        static_cast<LPCWSTR>(redir.path), redir.redirected, true);
+    }
+
     if (redir.redirected) {
       LOG_CALL()
           .addParam("source", ObjectAttributes)
@@ -962,6 +974,12 @@ NTSTATUS ntdll_mess_NtCreateFile(PHANDLE FileHandle, ACCESS_MASK DesiredAccess,
 
     if (res == STATUS_SUCCESS && rerouter.newReroute()) {
       rerouter.insertMapping(WRITE_CONTEXT());
+    }
+    if (!isReadOnlyOpen) {
+      auto ctx = READ_CONTEXT();
+      notifyPathMutated(ctx.get(), rerouter.realPathUtf8(),
+                        rerouter.fileName() ? rerouter.fileName() : inPathW,
+                        rerouter.wasRerouted(), true);
     }
 
     if (rerouter.wasRerouted() || rerouter.changedError() ||

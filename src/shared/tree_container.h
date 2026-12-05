@@ -1,9 +1,20 @@
+/*
+Userspace Virtual Filesystem
+
+Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+Modified by FastUSVFS contributors (2026): SHM pre-sizing, 3-slab bulk arena,
+versioned FastMeta_v1 header, cross-process RW lock, and invalidation epochs.
+
+This file is part of usvfs.
+*/
 #pragma once
 
 #include "directory_tree.h"
 #include "shared_memory.h"
 #include <atomic>
+#include <limits>
 #include <thread>
+#include <windows.h>
 
 namespace usvfs::shared
 {
@@ -152,6 +163,20 @@ public:
   void clear()
   {
     endBulkNodes();
+    if (!m_TreeMeta->bulkSlabs.empty()) {
+      bool soleUser = false;
+      {
+        bi::scoped_lock<bi::interprocess_mutex> lock(m_TreeMeta->mutex);
+        soleUser = (m_TreeMeta->referenceCount <= 1);
+      }
+      if (!soleUser) {
+        // Other hooked processes may still hold NodePtrT references into bulk slabs.
+        // Migrate to a fresh empty SHM block so the old segment & slabs remain valid
+        // until the last subscriber disconnects.
+        createEmptyFreshBlock();
+        return;
+      }
+    }
     m_TreeMeta->tree->clear();
     if (auto* mgr = m_SHM ? m_SHM->get_segment_manager() : nullptr) {
       for (const auto& slab : m_TreeMeta->bulkSlabs) {
@@ -164,7 +189,137 @@ public:
     bumpIniEpoch();
     bumpPhysRootEpoch();
     bumpStatDirtyEpoch();
+    m_TreeMeta->physicalWriteStatEpoch.store(0, std::memory_order_release);
     bumpStructureEpoch();
+  }
+
+  // Bounded cross-process RW spinlock on TreeMeta for SortedNodeVec mutation safety.
+  bool lockShared(DWORD timeoutMs = 100) const noexcept
+  {
+    if (!m_TreeMeta) {
+      return false;
+    }
+    constexpr std::uint32_t kWriterBit = 0x80000000u;
+    const ULONGLONG deadline           = ::GetTickCount64() + timeoutMs;
+    for (;;) {
+      std::uint32_t cur = m_TreeMeta->rwLock.load(std::memory_order_acquire);
+      if ((cur & kWriterBit) == 0 && cur < (kWriterBit - 1)) {
+        if (m_TreeMeta->rwLock.compare_exchange_weak(
+                cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+          return true;
+        }
+        continue;
+      }
+      if (::GetTickCount64() >= deadline) {
+        return false;
+      }
+      ::SwitchToThread();
+    }
+  }
+
+  void unlockShared() const noexcept
+  {
+    unlockSharedMeta(m_TreeMeta);
+  }
+
+  bool lockExclusive(DWORD timeoutMs = 100) const noexcept
+  {
+    if (!m_TreeMeta) {
+      return false;
+    }
+    constexpr std::uint32_t kWriterBit = 0x80000000u;
+    const ULONGLONG deadline           = ::GetTickCount64() + timeoutMs;
+    for (;;) {
+      std::uint32_t expected = 0;
+      if (m_TreeMeta->rwLock.compare_exchange_weak(
+              expected, kWriterBit, std::memory_order_acq_rel,
+              std::memory_order_acquire)) {
+        return true;
+      }
+      if (::GetTickCount64() >= deadline) {
+        return false;
+      }
+      ::SwitchToThread();
+    }
+  }
+
+  void unlockExclusive() const noexcept
+  {
+    unlockExclusiveMeta(m_TreeMeta);
+  }
+
+  // Re-entrant per-process cross-process RW lock helpers (called under HookContext::m_Mutex).
+  void enterRead(DWORD timeoutMs = 100) const noexcept
+  {
+    if (m_rwWriteDepth == 0 && m_rwReadDepth == 0) {
+      if (lockShared(timeoutMs)) {
+        m_rwHeldMode = 1;
+      }
+    }
+    ++m_rwReadDepth;
+  }
+
+  void leaveRead() const noexcept
+  {
+    if (m_rwReadDepth > 0) {
+      --m_rwReadDepth;
+    }
+    if (m_rwReadDepth == 0 && m_rwWriteDepth == 0 && m_rwHeldMode == 1) {
+      unlockSharedMeta(m_TreeMeta);
+      m_rwHeldMode = 0;
+    }
+  }
+
+  void enterWrite(DWORD timeoutMs = 100) const noexcept
+  {
+    if (m_rwWriteDepth == 0) {
+      if (m_rwHeldMode == 1) {
+        unlockSharedMeta(m_TreeMeta);
+        m_rwHeldMode = 0;
+      }
+      if (lockExclusive(timeoutMs)) {
+        m_rwHeldMode = 2;
+      }
+    }
+    ++m_rwWriteDepth;
+  }
+
+  void leaveWrite(DWORD timeoutMs = 100) const noexcept
+  {
+    if (m_rwWriteDepth > 0) {
+      --m_rwWriteDepth;
+    }
+    if (m_rwWriteDepth == 0) {
+      if (m_rwHeldMode == 2) {
+        if (m_rwReadDepth > 0) {
+          if (m_TreeMeta) {
+            m_TreeMeta->rwLock.store(1u, std::memory_order_release);
+          }
+          m_rwHeldMode = 1;
+        } else {
+          unlockExclusiveMeta(m_TreeMeta);
+          m_rwHeldMode = 0;
+        }
+      } else if (m_rwReadDepth > 0 && m_rwHeldMode == 0) {
+        if (lockShared(timeoutMs)) {
+          m_rwHeldMode = 1;
+        }
+      }
+    }
+  }
+
+  std::uint64_t physicalWriteStatEpoch() const noexcept
+  {
+    return m_TreeMeta
+               ? m_TreeMeta->physicalWriteStatEpoch.load(std::memory_order_acquire)
+               : 0;
+  }
+
+  void bumpPhysicalWriteStatEpoch() const noexcept
+  {
+    if (m_TreeMeta) {
+      m_TreeMeta->physicalWriteStatEpoch.fetch_add(1, std::memory_order_release);
+    }
   }
 
   std::uint64_t structureEpoch() const noexcept
@@ -298,7 +453,6 @@ public:
       return;
     }
     std::vector<std::string> deadSHMNames;
-    m_TreeMeta->outdated       = true;
     const std::string nextName = followupName(m_SHMName);
     SharedMemoryT* shm         = createSHM(nextName, newSize);
     while (!shm && newSize > m_SHM->get_size() * 2) {
@@ -306,36 +460,54 @@ public:
       shm = createSHM(nextName, newSize);
     }
     if (!shm) {
-      m_TreeMeta->outdated = false;
       return;
     }
-    // Pre-fault SHM pages in parallel across worker threads so subsequent bulk insertion
-    // does not pay serial soft page faults on the caller thread.
+    // Pre-fault SHM pages in parallel across worker threads BEFORE publishing the
+    // successor so other processes never attach to an uninitialized segment.
     const size_t freeNow = shm->get_free_memory();
     const size_t touchBytes =
         std::min(minBytes, freeNow > (4u << 20) ? (freeNow - (4u << 20)) : 0);
     if (touchBytes >= (4u << 20)) {
-      if (void* raw = shm->allocate(touchBytes, std::nothrow)) {
+      if (void* raw = shm->allocate(
+              static_cast<SegmentManagerT::size_type>(touchBytes), std::nothrow)) {
         auto* p                      = static_cast<volatile char*>(raw);
         constexpr size_t kNumThreads = 8;
         const size_t chunk = (touchBytes / kNumThreads) & ~static_cast<size_t>(4095);
         std::vector<std::thread> ths;
         ths.reserve(kNumThreads);
-        for (size_t t = 0; t < kNumThreads; ++t) {
-          const size_t start = t * chunk;
-          const size_t end   = (t + 1 == kNumThreads) ? touchBytes : (start + chunk);
-          ths.emplace_back([p, start, end]() {
-            for (size_t off = start; off < end; off += 4096) {
-              p[off] = 0;
+        struct JoinGuard
+        {
+          std::vector<std::thread>& v;
+          ~JoinGuard()
+          {
+            for (auto& t : v) {
+              if (t.joinable())
+                t.join();
             }
-          });
+          }
+        } guard{ths};
+        try {
+          for (size_t t = 0; t < kNumThreads; ++t) {
+            const size_t start = t * chunk;
+            const size_t end   = (t + 1 == kNumThreads) ? touchBytes : (start + chunk);
+            ths.emplace_back([p, start, end]() noexcept {
+              for (size_t off = start; off < end; off += 4096) {
+                p[off] = 0;
+              }
+            });
+          }
+        } catch (...) {
+          // JoinGuard joins already-started threads cleanly; partial prefault is harmless
         }
-        for (auto& th : ths)
-          th.join();
+        for (auto& th : ths) {
+          if (th.joinable())
+            th.join();
+        }
         shm->deallocate(raw);
       }
     }
-    const auto deadSHMName = activateSHM(shm, nextName);
+    // Copy tree into new SHM and publish outdated flag only after copyTree succeeds.
+    const auto deadSHMName = activateSHM(shm, nextName, true);
     if (deadSHMName) {
       deadSHMNames.push_back(*deadSHMName);
     }
@@ -419,7 +591,7 @@ public:
 
   // Pre-allocate 3 contiguous SHM slabs for bulk placement-new (nodes, strings, child arrays):
   // reduces hundreds of thousands of rbtree_best_fit SHM allocations to 3, tracked in TreeMeta
-  // so clear() and SHM teardown deallocate them cleanly.
+  // so clear() and SHM teardown deallocate them cleanly. Guards against 32-bit size_type truncation.
   void beginBulkNodes(size_t count, size_t strBytes = 0, size_t entryCount = 0)
   {
     m_BulkCur      = nullptr;
@@ -428,28 +600,39 @@ public:
     m_BulkStrRem   = 0;
     m_BulkEntryCur = nullptr;
     m_BulkEntryRem = 0;
-    if (count > 0) {
-      if (void* raw = m_SHM->allocate(count * sizeof(TreeT), std::nothrow)) {
-        if (registerBulkSlab(raw)) {
-          m_BulkCur = static_cast<TreeT*>(raw);
-          m_BulkRem = count;
+    constexpr size_t kMaxSlabBytes = static_cast<size_t>(1) << 30;  // 1 GiB (< uint32_t max)
+    const size_t freeMem           = m_SHM ? m_SHM->get_free_memory() : 0;
+    if (count > 0 && count <= kMaxSlabBytes / sizeof(TreeT)) {
+      const size_t bytes = count * sizeof(TreeT);
+      if (bytes <= freeMem) {
+        if (void* raw = m_SHM->allocate(
+                static_cast<SegmentManagerT::size_type>(bytes), std::nothrow)) {
+          if (registerBulkSlab(raw)) {
+            m_BulkCur = static_cast<TreeT*>(raw);
+            m_BulkRem = count;
+          }
         }
       }
     }
-    if (strBytes > 0) {
-      if (void* raw = m_SHM->allocate(strBytes, std::nothrow)) {
+    if (strBytes > 0 && strBytes <= kMaxSlabBytes && strBytes <= m_SHM->get_free_memory()) {
+      if (void* raw = m_SHM->allocate(
+              static_cast<SegmentManagerT::size_type>(strBytes), std::nothrow)) {
         if (registerBulkSlab(raw)) {
           m_BulkStrCur = static_cast<char*>(raw);
           m_BulkStrRem = strBytes;
         }
       }
     }
-    if (entryCount > 0) {
-      using EntryT = typename TreeT::NodeEntry;
-      if (void* raw = m_SHM->allocate(entryCount * sizeof(EntryT), std::nothrow)) {
-        if (registerBulkSlab(raw)) {
-          m_BulkEntryCur = static_cast<EntryT*>(raw);
-          m_BulkEntryRem = entryCount;
+    using EntryT = typename TreeT::NodeEntry;
+    if (entryCount > 0 && entryCount <= kMaxSlabBytes / sizeof(EntryT)) {
+      const size_t bytes = entryCount * sizeof(EntryT);
+      if (bytes <= m_SHM->get_free_memory()) {
+        if (void* raw = m_SHM->allocate(
+                static_cast<SegmentManagerT::size_type>(bytes), std::nothrow)) {
+          if (registerBulkSlab(raw)) {
+            m_BulkEntryCur = static_cast<EntryT*>(raw);
+            m_BulkEntryRem = entryCount;
+          }
         }
       }
     }
@@ -541,13 +724,20 @@ private:
       bulkSlabs.clear();
     }
 
+    static constexpr std::uint32_t kMagic         = 0x46555356u;  // "FUSV"
+    static constexpr std::uint32_t kLayoutVersion = 1u;
+
+    std::uint32_t magic{kMagic};
+    std::uint32_t layoutVersion{kLayoutVersion};
     OffsetPtrT<TreeT> tree;
     long referenceCount;
     bool outdated;
     bi::interprocess_mutex mutex;
+    std::atomic<std::uint32_t> rwLock{0};
     std::atomic<std::uint64_t> iniEpoch{1};
     std::atomic<std::uint64_t> physRootEpoch{1};
     std::atomic<std::uint64_t> statDirtyEpoch{1};
+    std::atomic<std::uint64_t> physicalWriteStatEpoch{0};
     std::atomic<std::uint64_t> structureEpoch{1};
     SlabVecT bulkSlabs;
   };
@@ -561,6 +751,32 @@ private:
   size_t m_BulkStrRem                        = 0;
   typename TreeT::NodeEntry* m_BulkEntryCur  = nullptr;
   size_t m_BulkEntryRem                      = 0;
+  mutable int m_rwReadDepth                  = 0;
+  mutable int m_rwWriteDepth                 = 0;
+  mutable int m_rwHeldMode                   = 0;  // 0=none, 1=shared, 2=exclusive
+
+  static void unlockSharedMeta(TreeMeta* meta) noexcept
+  {
+    if (!meta) {
+      return;
+    }
+    std::uint32_t cur = meta->rwLock.load(std::memory_order_relaxed);
+    while ((cur & 0x7FFFFFFFu) > 0) {
+      if (meta->rwLock.compare_exchange_weak(
+              cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return;
+      }
+    }
+  }
+
+  static void unlockExclusiveMeta(TreeMeta* meta) noexcept
+  {
+    if (!meta) {
+      return;
+    }
+    constexpr std::uint32_t kWriterBit = 0x80000000u;
+    meta->rwLock.fetch_and(~kWriterBit, std::memory_order_release);
+  }
 
   bool registerBulkSlab(void* raw) noexcept
   {
@@ -687,23 +903,26 @@ private:
    */
   void copyTree(TreeT* destination, const TreeT* reference)
   {
-    VoidAllocatorT allocator = VoidAllocatorT(m_SHM->get_segment_manager());
-    const TreeFlags dstBulk  = destination->m_Flags & FLAG_BULK_OWNED;
+    copyTreeInto(m_SHM->get_segment_manager(), destination, reference);
+  }
+
+  void copyTreeInto(SegmentManagerT* segMgr, TreeT* destination, const TreeT* reference)
+  {
+    VoidAllocatorT allocator(segMgr);
+    const TreeFlags dstBulk = destination->m_Flags & FLAG_BULK_OWNED;
     destination->m_Flags =
         static_cast<TreeFlags>((reference->m_Flags & ~FLAG_BULK_OWNED) | dstBulk);
     dataAssign(destination->m_Data, reference->m_Data);
     destination->m_Name.assign(reference->m_Name.c_str());
 
     for (const auto& kv : reference->m_Nodes) {
-      TreeT* newNode = createSubNode(allocator, "", true, createEmpty());
+      TreeT* newNode                      = createSubNode(allocator, "", true, createDataEmpty<typename TreeT::DataT>(allocator));
       typename TreeT::NodePtrT newNodePtr = createSubPtr(newNode);
 
-      // need to set self BEFORE recursively copying the subtree, otherwise
-      // how would we assign parent pointers?
       newNode->m_Self = newNodePtr;
 
       TreeT* source = reinterpret_cast<TreeT*>(kv.second.get().get());
-      copyTree(newNode, source);
+      copyTreeInto(segMgr, newNode, source);
       destination->set(newNode->m_Name, newNodePtr);
       newNode->m_Parent = destination->m_Self;
     }
@@ -780,21 +999,33 @@ private:
   //
   // see reassign()
   //
-  std::optional<std::string> activateSHM(SharedMemoryT* shm, const std::string& SHMName)
+  std::optional<std::string> activateSHM(SharedMemoryT* shm, const std::string& SHMName,
+                                         bool markOldOutdated = false,
+                                         bool copyExisting    = true)
   {
-    std::shared_ptr<SharedMemoryT> oldSHM = m_SHM;
+    std::shared_ptr<SharedMemoryT> nextSHM(shm);
+    std::pair<TreeMeta*, SharedMemoryT::size_type> res =
+        nextSHM->find<TreeMeta>("FastMeta_v1");
 
-    m_SHM.reset(shm);
-    std::pair<TreeMeta*, SharedMemoryT::size_type> res = m_SHM->find<TreeMeta>("Meta");
-
-    if (res.first == nullptr) {
-      res.first = m_SHM->construct<TreeMeta>("Meta")(createEmpty(),
-                                                     m_SHM->get_segment_manager());
+    if (res.first != nullptr) {
+      if (res.first->magic != TreeMeta::kMagic ||
+          res.first->layoutVersion != TreeMeta::kLayoutVersion) {
+        USVFS_THROW_EXCEPTION(usage_error()
+                              << ex_msg("incompatible FastUSVFS SHM layout version"));
+      }
+    } else {
+      VoidAllocatorT nextAlloc(nextSHM->get_segment_manager());
+      res.first = nextSHM->construct<TreeMeta>("FastMeta_v1")(
+          createDataEmpty<typename TreeT::DataT>(nextAlloc),
+          nextSHM->get_segment_manager());
       if (res.first == nullptr) {
         USVFS_THROW_EXCEPTION(bi::bad_alloc());
       }
       if (m_TreeMeta != nullptr) {
-        copyTree(res.first->tree.get(), m_TreeMeta->tree.get());
+        if (copyExisting) {
+          copyTreeInto(nextSHM->get_segment_manager(), res.first->tree.get(),
+                       m_TreeMeta->tree.get());
+        }
         res.first->iniEpoch.store(
             m_TreeMeta->iniEpoch.load(std::memory_order_acquire) + 1,
             std::memory_order_release);
@@ -804,27 +1035,74 @@ private:
         res.first->statDirtyEpoch.store(
             m_TreeMeta->statDirtyEpoch.load(std::memory_order_acquire) + 1,
             std::memory_order_release);
+        res.first->physicalWriteStatEpoch.store(
+            copyExisting
+                ? m_TreeMeta->physicalWriteStatEpoch.load(std::memory_order_acquire)
+                : 0,
+            std::memory_order_release);
         res.first->structureEpoch.store(
             m_TreeMeta->structureEpoch.load(std::memory_order_acquire) + 1,
             std::memory_order_release);
       }
     }
 
-    increaseRefCount(res.first);
-
-    std::optional<std::string> deadSHMName;
-
-    if (oldSHM.get() != nullptr) {
-      const bool lastUser = unassign(oldSHM, m_TreeMeta);
-      if (lastUser) {
-        deadSHMName = m_SHMName;
-      }
+    // Publish the new segment as current only after construction + copyTree succeed.
+    if (markOldOutdated && m_TreeMeta != nullptr) {
+      m_TreeMeta->outdated = true;
     }
 
+    increaseRefCount(res.first);
+
+    const int prevHeldMode                = m_rwHeldMode;
+    std::shared_ptr<SharedMemoryT> oldSHM = std::move(m_SHM);
+    TreeMeta* oldMeta                     = m_TreeMeta;
+    std::string oldName                   = m_SHMName;
+
+    if (oldMeta != nullptr) {
+      if (prevHeldMode == 1) {
+        unlockSharedMeta(oldMeta);
+      } else if (prevHeldMode == 2) {
+        unlockExclusiveMeta(oldMeta);
+      }
+      m_rwHeldMode = 0;
+    }
+
+    m_SHM      = std::move(nextSHM);
     m_TreeMeta = res.first;
     m_SHMName  = SHMName;
 
+    if (prevHeldMode == 2) {
+      if (lockExclusive(100)) {
+        m_rwHeldMode = 2;
+      }
+    } else if (prevHeldMode == 1) {
+      if (lockShared(100)) {
+        m_rwHeldMode = 1;
+      }
+    }
+
+    std::optional<std::string> deadSHMName;
+    if (oldSHM.get() != nullptr) {
+      const bool lastUser = unassign(oldSHM, oldMeta);
+      if (lastUser) {
+        deadSHMName = oldName;
+      }
+    }
+
     return deadSHMName;
+  }
+
+  void createEmptyFreshBlock()
+  {
+    const std::string nextName = followupName(m_SHMName);
+    SharedMemoryT* shm         = createSHM(nextName, m_SHM->get_size());
+    if (!shm) {
+      return;
+    }
+    const auto deadSHMName = activateSHM(shm, nextName, true, false);
+    if (deadSHMName) {
+      bi::shared_memory_object::remove(deadSHMName->c_str());
+    }
   }
 
   static std::string followupName(const std::string& currentName)
@@ -987,13 +1265,6 @@ private:
   //
   void createNewBlock(std::vector<std::string>& deadSHMNames)
   {
-    // the current block is now considered stale, so make sure other processes
-    // are aware of it and try to find the new block
-    //
-    // todo: there really should be some synchronization here, another process
-    //       can pick up this flag before the next block has been created
-    m_TreeMeta->outdated = true;
-
     // the shm name is something like "mod_organizer_3", which becomes
     // "mod_organizer_4"
     const std::string nextName = followupName(m_SHMName);
@@ -1008,7 +1279,7 @@ private:
     }
 
     spdlog::get("usvfs")->info("{0} created, activating", nextName);
-    const auto deadSHMName = activateSHM(shm, nextName);
+    const auto deadSHMName = activateSHM(shm, nextName, true, true);
 
     // if this process was the last user of the previous block, it must be
     // deallocated, but only after this whole thing is finished, because it

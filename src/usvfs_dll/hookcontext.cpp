@@ -2,6 +2,7 @@
 Userspace Virtual Filesystem
 
 Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+Modified by FastUSVFS contributors (2026): cross-process SHM RW locking in read/write access.
 
 This file is part of usvfs.
 
@@ -134,8 +135,8 @@ HookContext::ConstPtr HookContext::readAccess(const char*)
 {
   BOOST_ASSERT(s_Instance != nullptr);
 
-  // TODO: this should be a shared mutex!
   s_Instance->m_Mutex.wait(200);
+  s_Instance->m_Tree.enterRead(100);
   return ConstPtr(s_Instance, unlockShared);
 }
 
@@ -144,6 +145,7 @@ HookContext::Ptr HookContext::writeAccess(const char*)
   BOOST_ASSERT(s_Instance != nullptr);
 
   s_Instance->m_Mutex.wait(200);
+  s_Instance->m_Tree.enterWrite(100);
   return Ptr(s_Instance, unlock);
 }
 
@@ -313,11 +315,13 @@ std::vector<std::future<int>>& HookContext::delayed()
 
 void HookContext::unlock(HookContext* instance)
 {
+  instance->m_Tree.leaveWrite(100);
   instance->m_Mutex.signal();
 }
 
 void HookContext::unlockShared(const HookContext* instance)
 {
+  instance->m_Tree.leaveRead();
   instance->m_Mutex.signal();
 }
 

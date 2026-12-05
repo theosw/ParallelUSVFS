@@ -68,6 +68,9 @@ install(FILES
   DESTINATION lib/cmake/usvfs
 )
 
+install(FILES LICENSE DESTINATION .)
+install(DIRECTORY licenses DESTINATION .)
+
 option(USVFS_BUILD_BENCHMARKS "Build USVFS benchmarks along with the tests." OFF)
 
 if (BUILD_TESTING)

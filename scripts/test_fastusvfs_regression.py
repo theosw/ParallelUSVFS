@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 FastUSVFS contributors.
 """Automated FastUSVFS regression suite.
 
 Exercises:
@@ -178,6 +180,8 @@ def build_synthetic_fixture(root: Path):
         (m / "Meshes" / "Armor" / "Shared.nif").write_bytes(f"NIF_{i}".encode() * 10)
         (m / "Meshes" / "Armor" / f"skip_{i}.nif.mohidden").write_bytes(b"HIDDEN")
         (m / "SKSE" / "Plugins" / f"plug_{i}.dll").write_bytes(b"MZ" + bytes(i + 10))
+        if i in (0, 1):
+            (m / "SKSE" / "Plugins" / "shared_override.dll").write_bytes(f"MZ_MOD_{i}".encode())
         if i == 2:
             # Case collision with Shared.nif
             (m / "Meshes" / "Armor" / "shared.NIF").write_bytes(b"CASE_WIN")
@@ -216,6 +220,7 @@ def build_synthetic_fixture(root: Path):
     (ini_mod / "SKSE" / "Plugins" / "Ärger_ü.ini").write_bytes(
         b"[General]\r\nsKey = unicode_path_val\r\n"
     )
+    (ini_mod / "phys_alias_target.bin").write_bytes(b"INITIAL_16_BYTES")
     mods.append((str(ini_mod), LINKFLAG_RECURSIVE))
 
     overwrite = root / "overwrite"
@@ -436,6 +441,44 @@ new_out = data / 'Nemesis_Output' / 'behaviors.hkx'
 new_out.parent.mkdir(parents=True, exist_ok=True)
 new_out.write_bytes(b'HKX_BEHAVIOR_DATA')
 assert new_out.exists() and new_out.stat().st_size == 17
+
+# 11. Relative INI path + os.chdir() must NOT return stale cached entry from previous CWD
+dir_a = Path({str(root / "rel_ini_a")!r})
+dir_b = Path({str(root / "rel_ini_b")!r})
+dir_a.mkdir(exist_ok=True); dir_b.mkdir(exist_ok=True)
+(dir_a / 'rel.ini').write_text('[General]\\nsVal=FROM_A\\n', encoding='ascii')
+(dir_b / 'rel.ini').write_text('[General]\\nsVal=FROM_B\\n', encoding='ascii')
+orig_cwd = os.getcwd()
+try:
+    os.chdir(dir_a)
+    assert qW('.\\\\rel.ini', 'General', 'sVal', 'DEF')[1] == 'FROM_A'
+    os.chdir(dir_b)
+    assert qW('.\\\\rel.ini', 'General', 'sVal', 'DEF')[1] == 'FROM_B', 'Relative INI path returned stale CWD entry!'
+finally:
+    os.chdir(orig_cwd)
+
+# 12. \\?\\UNC\\... path must not be corrupted by fastCanonicalizePathW
+unc_dir = Path({str(root / "UNC" / "local_decoy")!r})
+unc_dir.mkdir(parents=True, exist_ok=True)
+(unc_dir / 'decoy.txt').write_text('WRONG', encoding='ascii')
+orig_cwd2 = os.getcwd()
+try:
+    os.chdir({str(root)!r})
+    # If fastCanonicalizePathW stripped \\?\\ and prepended CWD onto UNC\\local_decoy\\decoy.txt,
+    # GetFileAttributesW would falsely find decoy.txt!
+    attr_unc = k32.GetFileAttributesW(r'\\\\?\\UNC\\local_decoy\\decoy.txt')
+    assert (attr_unc & 0xFFFFFFFF) == 0xFFFFFFFF, f'UNC extended path was wrongly resolved against CWD! attr={{attr_unc:#x}}'
+finally:
+    os.chdir(orig_cwd2)
+
+# 13. Direct physical-alias write to mapped mod file (BodySlide/Synthesis pattern)
+# Must invalidate CachedFileStat for all hooked processes!
+phys_mod_file = Path({str(root / "mods" / "Mod_INI" / "phys_alias_target.bin")!r})
+virt_mod_file = data / 'phys_alias_target.bin'
+assert virt_mod_file.stat().st_size == 16
+phys_payload = b'DIRECT_PHYSICAL_MOD_WRITE_' * 30
+phys_mod_file.write_bytes(phys_payload)
+assert virt_mod_file.stat().st_size == len(phys_payload), f'Stale virtual stat after physical-alias write: {{virt_mod_file.stat().st_size}} != {{len(phys_payload)}}'
 print('CHILD1_OK')
 """
             rc1, out1 = run_hooked_python(dll, child1, str(root))
@@ -462,6 +505,7 @@ assert (data / 'mod_0.esp').stat().st_size == len(b'XEDIT_SAVED_PLUGIN_DATA_' * 
 assert (data / 'mod_1.esp').stat().st_size == len(b'COPIED_PAYLOAD_1234567890' * 15)
 assert not (data / 'mod_4.esp').exists()
 assert (data / 'Nemesis_Output' / 'behaviors.hkx').read_bytes() == b'HKX_BEHAVIOR_DATA'
+assert (data / 'phys_alias_target.bin').stat().st_size == len(b'DIRECT_PHYSICAL_MOD_WRITE_' * 30), 'Cross-process stale stat after physical-alias write!'
 print('CHILD2_OK')
 """
             rc2, out2 = run_hooked_python(dll, child2, str(root))

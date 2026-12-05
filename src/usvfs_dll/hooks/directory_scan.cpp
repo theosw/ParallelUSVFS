@@ -1,3 +1,5 @@
+// Modified by FastUSVFS contributors (2026): cached stat directory synthesis with
+// cross-process epoch and seqlock verification.
 #include "directory_scan.h"
 
 #include <algorithm>
@@ -1073,6 +1075,8 @@ std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const UnicodeString& 
   TreeDirectorySnapshot snapshot;
   snapshot.statDirtyEpoch = context->redirectionTable().statDirtyEpoch();
   snapshot.children.reserve(node->numNodes());
+  const bool allowCachedStat = !usvfs::isStatCacheDisabled() &&
+                               context->redirectionTable().physicalWriteStatEpoch() == 0;
   for (auto child = node->filesBegin(); child != node->filesEnd(); ++child) {
     const auto& subNode    = child->second;
     const auto& linkTarget = subNode->data().linkTarget;
@@ -1083,9 +1087,13 @@ std::optional<TreeDirectorySnapshot> snapshotTreeDirectory(const UnicodeString& 
     if (linkTarget.length() == 0 || subNode->hasFlag(usvfs::shared::FLAG_DUMMY)) {
       continue;
     }
+    usvfs::CachedFileStat childStat{};
+    if (allowCachedStat) {
+      subNode->data().stat.tryRead(childStat);
+    }
     snapshot.children.push_back(
         {subNode->name(), std::string(linkTarget.c_str(), linkTarget.length()),
-         subNode->data().stat});
+         childStat});
   }
   return snapshot;
 }

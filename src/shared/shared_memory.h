@@ -2,6 +2,7 @@
 Userspace Virtual Filesystem
 
 Copyright (C) 2015 Sebastian Herbord. All rights reserved.
+Modified by FastUSVFS contributors (2026): ShmStr compact SHM string.
 
 This file is part of usvfs.
 

@@ -136,15 +136,27 @@ inline bool fastCanonicalizePathW(const wchar_t* inPath, std::wstring& outW,
   if (!inPath || !inPath[0]) {
     return false;
   }
+  bool hadExtendedPrefix = false;
   if ((inPath[0] == L'\\' && inPath[1] == L'\\' && inPath[2] == L'?' &&
        inPath[3] == L'\\') ||
       (inPath[0] == L'\\' && inPath[1] == L'?' && inPath[2] == L'?' &&
        inPath[3] == L'\\')) {
     inPath += 4;
+    hadExtendedPrefix = true;
+  }
+  const auto isAsciiDriveLetter = [](wchar_t c) noexcept {
+    return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+  };
+  if (hadExtendedPrefix) {
+    // Reject \\?\UNC\..., \\?\Volume{...}\..., \\?\GLOBALROOT\... -> fallback.
+    if (!isAsciiDriveLetter(inPath[0]) || inPath[1] != L':' ||
+        (inPath[2] != L'\\' && inPath[2] != L'/')) {
+      return false;
+    }
   }
   const wchar_t* p = inPath;
   std::wstring joined;
-  if (!(p[0] && p[1] == L':')) {
+  if (!(isAsciiDriveLetter(p[0]) && p[1] == L':')) {
     if (p[0] == L'\\' || p[0] == L'/') {
       return false;  // UNC or drive-relative root -> fallback
     }
@@ -160,7 +172,7 @@ inline bool fastCanonicalizePathW(const wchar_t* inPath, std::wstring& outW,
     }
     joined.append(p);
     p = joined.c_str();
-    if (!(p[0] && p[1] == L':')) {
+    if (!(isAsciiDriveLetter(p[0]) && p[1] == L':')) {
       return false;
     }
   }
@@ -375,24 +387,21 @@ public:
       return;
     }
     const std::uint64_t gen = HookContext::generation();
-    const Snapshot* cur     = m_snap.load(std::memory_order_acquire);
-    if (cur && cur->gen == gen && cur->structureEpoch == structureEpoch) {
-      return;
+    {
+      std::shared_lock lk(m_snapMutex);
+      if (m_snap && m_snap->gen == gen && m_snap->structureEpoch == structureEpoch) {
+        return;
+      }
     }
-    std::lock_guard lk(m_initMutex);
-    cur = m_snap.load(std::memory_order_relaxed);
-    if (cur && cur->gen == gen && cur->structureEpoch == structureEpoch) {
-      return;
-    }
-    auto* next           = new Snapshot();
+    auto next            = std::make_shared<Snapshot>();
     next->gen            = gen;
     next->structureEpoch = structureEpoch;
     collectMappedRoots(ctx->redirectionTable().get(), L"", *next);
-    m_snap.store(next, std::memory_order_release);
-    // Keep old snapshots alive in m_retired so lock-free readers never dangle.
-    if (cur) {
-      m_retired.push_back(cur);
+    std::unique_lock lk(m_snapMutex);
+    if (m_snap && m_snap->gen == gen && m_snap->structureEpoch == structureEpoch) {
+      return;
     }
+    m_snap = std::move(next);
   }
 
   // Returns false ONLY when ntPath is provably outside every mapped VFS root and not
@@ -406,7 +415,11 @@ public:
     if (isDeviceNtPath(objName)) {
       return false;
     }
-    const Snapshot* s = m_snap.load(std::memory_order_acquire);
+    std::shared_ptr<const Snapshot> s;
+    {
+      std::shared_lock lk(m_snapMutex);
+      s = m_snap;
+    }
     if (!s || s->gen != HookContext::generation() ||
         s->structureEpoch != structureEpoch || s->rootsLower.empty() ||
         s->hasNonAsciiRoot) {
@@ -517,9 +530,8 @@ private:
     }
   }
 
-  std::mutex m_initMutex;
-  std::atomic<const Snapshot*> m_snap{nullptr};
-  std::vector<const Snapshot*> m_retired;
+  mutable std::shared_mutex m_snapMutex;
+  std::shared_ptr<const Snapshot> m_snap;
 };
 
 // Physical snapshot of mapped destination roots (e.g. Data\) so negative loose-file
@@ -562,39 +574,55 @@ public:
       }
       return;
     }
+    // Collect FLAG_CREATETARGET directories under ctx, then scan disk outside m_mutex.
+    std::vector<std::wstring> targetRoots;
+    collectCreateTargets(ctx->redirectionTable().get(), L"", targetRoots);
+
+    std::vector<RootEntry> builtRoots;
+    {
+      FunctionGroupLock hookGuard(MutExHookGroup::ALL_GROUPS);
+      for (const auto& rootW : targetRoots) {
+        std::wstring cleanW = rootW;
+        while (cleanW.size() > 3 &&
+               (cleanW.back() == L'\\' || cleanW.back() == L'/')) {
+          cleanW.pop_back();
+        }
+        const DWORD rootAttr = ::GetFileAttributesW(cleanW.c_str());
+        if (rootAttr == INVALID_FILE_ATTRIBUTES ||
+            (rootAttr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+            (rootAttr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+          continue;
+        }
+        std::string rootU8 = wideToUtf8FastRuntime(cleanW.c_str(), cleanW.size());
+        if (rootU8.empty() || !isPureAscii(rootU8)) {
+          continue;
+        }
+        RootEntry entry;
+        entry.prefixLower = toLowerAsciiString(rootU8);
+        if (entry.prefixLower.back() != '\\') {
+          entry.prefixLower.push_back('\\');
+        }
+        bool abortScan = false;
+        scanPhysicalDir(cleanW, "", entry.relEntriesLower, abortScan, 4096);
+        if (!abortScan) {
+          if (auto log = spdlog::get("usvfs")) {
+            log->info("fast runtime: physical root snapshot '{}' ({} entries)",
+                      entry.prefixLower, entry.relEntriesLower.size());
+          }
+          builtRoots.push_back(std::move(entry));
+        }
+      }
+    }
+
     std::unique_lock lk(m_mutex);
     if (m_initGen.load(std::memory_order_relaxed) == gen) {
       return;
     }
-    m_roots.clear();
-    // Collect FLAG_CREATETARGET directories from the redirection tree (e.g. Data\)
-    std::vector<std::wstring> targetRoots;
-    collectCreateTargets(ctx->redirectionTable().get(), L"", targetRoots);
-
-    // Snapshot each physical root using unhooked FindFirstFileExW (capped at 8192 entries)
-    FunctionGroupLock hookGuard(MutExHookGroup::ALL_GROUPS);
-    for (const auto& rootW : targetRoots) {
-      RootEntry entry;
-      std::wstring cleanW = rootW;
-      while (cleanW.size() > 3 && (cleanW.back() == L'\\' || cleanW.back() == L'/')) {
-        cleanW.pop_back();
-      }
-      std::string rootU8 = wideToUtf8FastRuntime(cleanW.c_str(), cleanW.size());
-      if (rootU8.empty() || !isPureAscii(rootU8)) {
-        continue;
-      }
-      entry.prefixLower = toLowerAsciiString(rootU8);
-      if (entry.prefixLower.back() != '\\') {
-        entry.prefixLower.push_back('\\');
-      }
-      bool abortScan = false;
-      scanPhysicalDir(cleanW, "", entry.relEntriesLower, abortScan, 8192);
-      if (!abortScan) {
-        if (auto log = spdlog::get("usvfs")) {
-          log->info("fast runtime: physical root snapshot '{}' ({} entries)",
-                    entry.prefixLower, entry.relEntriesLower.size());
-        }
-        m_roots.push_back(std::move(entry));
+    m_roots = std::move(builtRoots);
+    // If another process bumped physRootEpoch while we scanned, mark roots dirty.
+    if (ctx->redirectionTable().physRootEpoch() != epoch) {
+      for (auto& root : m_roots) {
+        root.dirty.store(true, std::memory_order_release);
       }
     }
     m_initEpoch.store(epoch, std::memory_order_release);
@@ -759,6 +787,10 @@ private:
                                   FindExSearchNameMatch, nullptr,
                                   FIND_FIRST_EX_LARGE_FETCH);
     if (h == INVALID_HANDLE_VALUE) {
+      const DWORD err = ::GetLastError();
+      if (err != ERROR_FILE_NOT_FOUND) {
+        abortScan = true;
+      }
       return;
     }
     do {
@@ -787,6 +819,9 @@ private:
         scanPhysicalDir(dirW + L"\\" + fn, rel, out, abortScan, maxEntries, depth + 1);
       }
     } while (!abortScan && ::FindNextFileW(h, &fd));
+    if (!abortScan && ::GetLastError() != ERROR_NO_MORE_FILES) {
+      abortScan = true;
+    }
     ::FindClose(h);
   }
 
@@ -816,6 +851,24 @@ public:
     return inst;
   }
 
+  static bool isAbsDrivePathA(LPCSTR p) noexcept
+  {
+    if (!p) {
+      return false;
+    }
+    return ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+           p[1] == ':' && (p[2] == '\\' || p[2] == '/');
+  }
+
+  static bool isAbsDrivePathW(LPCWSTR p) noexcept
+  {
+    if (!p) {
+      return false;
+    }
+    return ((p[0] >= L'A' && p[0] <= L'Z') || (p[0] >= L'a' && p[0] <= L'z')) &&
+           p[1] == L':' && (p[2] == L'\\' || p[2] == L'/');
+  }
+
   void syncEpoch(std::uint64_t gen, std::uint64_t shmIniEpoch)
   {
     if (m_cachedGen.load(std::memory_order_acquire) == gen &&
@@ -828,6 +881,7 @@ public:
       m_files.clear();
       m_rerouteCache.clear();
       m_entryCount.store(0, std::memory_order_release);
+      m_localClearSeq.fetch_add(1, std::memory_order_release);
       m_cachedGen.store(gen, std::memory_order_release);
       m_cachedEpoch.store(shmIniEpoch, std::memory_order_release);
     }
@@ -839,6 +893,7 @@ public:
     m_files.clear();
     m_rerouteCache.clear();
     m_entryCount.store(0, std::memory_order_release);
+    m_localClearSeq.fetch_add(1, std::memory_order_release);
   }
 
   void invalidatePath(const wchar_t* pathW)
@@ -847,12 +902,14 @@ public:
       return;
     }
     if (m_entryCount.load(std::memory_order_acquire) == 0) {
+      m_localClearSeq.fetch_add(1, std::memory_order_release);
       return;
     }
     std::unique_lock lk(m_mutex);
     m_files.clear();
     m_rerouteCache.clear();
     m_entryCount.store(0, std::memory_order_release);
+    m_localClearSeq.fetch_add(1, std::memory_order_release);
   }
 
   // Returns true if answered from cache (result written to outLen), false to fall back to Win32.
@@ -909,6 +966,9 @@ public:
     }
     lpReturnedString[toCopy] = '\0';
     outLen                   = static_cast<DWORD>(toCopy);
+    if (!parsed->exists) {
+      ::SetLastError(ERROR_FILE_NOT_FOUND);
+    }
     return true;
   }
 
@@ -969,6 +1029,9 @@ public:
     }
     lpReturnedString[toCopy] = L'\0';
     outLen                   = static_cast<DWORD>(toCopy);
+    if (!parsed->exists) {
+      ::SetLastError(ERROR_FILE_NOT_FOUND);
+    }
     return true;
   }
 
@@ -1047,6 +1110,9 @@ private:
   std::shared_ptr<ParsedIni> getOrLoad(const std::wstring& pathW,
                                        const std::wstring& keyPath)
   {
+    const std::uint64_t clearSeqBefore = m_localClearSeq.load(std::memory_order_acquire);
+    const std::uint64_t epochBefore    = m_cachedEpoch.load(std::memory_order_acquire);
+    const std::uint64_t genBefore      = m_cachedGen.load(std::memory_order_acquire);
     {
       std::shared_lock lk(m_mutex);
       auto it = m_files.find(keyPath);
@@ -1095,6 +1161,12 @@ private:
     }
 
     std::unique_lock lk(m_mutex);
+    if (m_localClearSeq.load(std::memory_order_acquire) != clearSeqBefore ||
+        m_cachedEpoch.load(std::memory_order_acquire) != epochBefore ||
+        m_cachedGen.load(std::memory_order_acquire) != genBefore) {
+      // Cache was invalidated while reading disk; return result without caching stale data.
+      return parsed;
+    }
     if (m_files.size() > 512) {
       m_files.clear();
     }
@@ -1195,6 +1267,7 @@ private:
 
   mutable std::shared_mutex m_mutex;
   std::atomic<std::size_t> m_entryCount{0};
+  std::atomic<std::uint64_t> m_localClearSeq{0};
   std::atomic<std::uint64_t> m_cachedGen{0};
   std::atomic<std::uint64_t> m_cachedEpoch{0};
   std::unordered_map<std::wstring, std::shared_ptr<ParsedIni>> m_files;
@@ -1216,7 +1289,7 @@ public:
 
   void markDirtyUtf8(std::string_view path)
   {
-    if (path.empty()) {
+    if (path.empty() || m_overflowAllDirty.load(std::memory_order_acquire)) {
       return;
     }
     std::string key = normalizeKeyUtf8(path);
@@ -1224,6 +1297,15 @@ public:
       return;
     }
     std::unique_lock lk(m_mutex);
+    if (m_overflowAllDirty.load(std::memory_order_relaxed)) {
+      return;
+    }
+    if (m_dirty.size() >= kMaxDirtyEntries) {
+      m_dirty.clear();
+      m_overflowAllDirty.store(true, std::memory_order_release);
+      m_dirtyCount.fetch_add(1, std::memory_order_release);
+      return;
+    }
     if (m_dirty.emplace(std::move(key)).second) {
       m_dirtyCount.fetch_add(1, std::memory_order_release);
     }
@@ -1231,7 +1313,7 @@ public:
 
   void markDirtyW(const wchar_t* path)
   {
-    if (!path || !path[0]) {
+    if (!path || !path[0] || m_overflowAllDirty.load(std::memory_order_acquire)) {
       return;
     }
     std::string u8 = wideToUtf8FastRuntime(path, ::wcslen(path));
@@ -1240,6 +1322,9 @@ public:
 
   bool isDirtyUtf8(std::string_view path) const noexcept
   {
+    if (m_overflowAllDirty.load(std::memory_order_acquire)) {
+      return true;
+    }
     if (m_dirtyCount.load(std::memory_order_acquire) == 0 || path.empty()) {
       return false;
     }
@@ -1247,15 +1332,20 @@ public:
     std::size_t n = 0;
     if (normalizeKeyUtf8Stack(path, stackBuf, sizeof(stackBuf), n)) {
       std::shared_lock lk(m_mutex);
-      return m_dirty.find(std::string_view(stackBuf, n)) != m_dirty.end();
+      return m_overflowAllDirty.load(std::memory_order_relaxed) ||
+             m_dirty.find(std::string_view(stackBuf, n)) != m_dirty.end();
     }
     std::string key = normalizeKeyUtf8(path);
     std::shared_lock lk(m_mutex);
-    return m_dirty.find(std::string_view(key)) != m_dirty.end();
+    return m_overflowAllDirty.load(std::memory_order_relaxed) ||
+           m_dirty.find(std::string_view(key)) != m_dirty.end();
   }
 
   bool isDirtyW(const wchar_t* path) const noexcept
   {
+    if (m_overflowAllDirty.load(std::memory_order_acquire)) {
+      return true;
+    }
     if (m_dirtyCount.load(std::memory_order_acquire) == 0 || !path || !path[0]) {
       return false;
     }
@@ -1263,7 +1353,8 @@ public:
     std::size_t n = 0;
     if (normalizeKeyWStack(path, stackBuf, sizeof(stackBuf), n)) {
       std::shared_lock lk(m_mutex);
-      return m_dirty.find(std::string_view(stackBuf, n)) != m_dirty.end();
+      return m_overflowAllDirty.load(std::memory_order_relaxed) ||
+             m_dirty.find(std::string_view(stackBuf, n)) != m_dirty.end();
     }
     std::string u8 = wideToUtf8FastRuntime(path, ::wcslen(path));
     return isDirtyUtf8(u8);
@@ -1349,9 +1440,172 @@ private:
     return out;
   }
 
+  static constexpr std::size_t kMaxDirtyEntries = 32768;
   mutable std::shared_mutex m_mutex;
   std::atomic<std::uint64_t> m_dirtyCount{0};
+  std::atomic<bool> m_overflowAllDirty{false};
   TransparentStringSet m_dirty;
+};
+
+// Prefix-free index of physical source roots mapped into the VFS (e.g. mod folders).
+// Used when a process mutates a non-rerouted physical path so writes directly into a
+// mapped mod source folder bump TreeMeta::physicalWriteStatEpoch without invalidating
+// stat caches on unrelated writes (game saves, logs, temp files).
+class MappedSourceRootFilter
+{
+public:
+  struct Snapshot
+  {
+    std::uint64_t gen            = 0;
+    std::uint64_t structureEpoch = 0;
+    std::uint32_t driveMask      = 0;
+    bool hasNonAsciiRoot         = false;
+    std::vector<std::string> rootsLower;  // sorted, prefix-free, each ends with '\'
+  };
+
+  static MappedSourceRootFilter& instance()
+  {
+    static MappedSourceRootFilter inst;
+    return inst;
+  }
+
+  bool couldBeMappedSource(const HookContext* ctx, const wchar_t* physicalPathW)
+  {
+    if (!ctx || !physicalPathW || !physicalPathW[0]) {
+      return false;
+    }
+    const std::uint64_t gen            = HookContext::generation();
+    const std::uint64_t structureEpoch = ctx->redirectionTable().structureEpoch();
+    std::shared_ptr<const Snapshot> snap;
+    {
+      std::shared_lock lk(m_mutex);
+      if (m_snap && m_snap->gen == gen && m_snap->structureEpoch == structureEpoch) {
+        snap = m_snap;
+      }
+    }
+    if (!snap) {
+      auto built            = std::make_shared<Snapshot>();
+      built->gen            = gen;
+      built->structureEpoch = structureEpoch;
+      collectSourceDirs(ctx->redirectionTable().get(), *built);
+      finalizeRoots(*built);
+      std::unique_lock lk(m_mutex);
+      if (m_snap && m_snap->gen == gen && m_snap->structureEpoch == structureEpoch) {
+        snap = m_snap;
+      } else {
+        m_snap = built;
+        snap   = std::move(built);
+      }
+    }
+    if (snap->hasNonAsciiRoot) {
+      return true;
+    }
+    if (snap->rootsLower.empty()) {
+      return false;
+    }
+    std::wstring canonW;
+    std::string canonU8;
+    if (!fastCanonicalizePathW(physicalPathW, canonW, canonU8) ||
+        !isPureAscii(canonU8) || canonU8.size() < 3) {
+      return true;
+    }
+    const unsigned char d = toLowerAsciiByte(static_cast<unsigned char>(canonU8[0]));
+    if (d < 'a' || d > 'z') {
+      return true;
+    }
+    if ((snap->driveMask & (1u << static_cast<unsigned>(d - 'a'))) == 0) {
+      return false;
+    }
+    std::string lower = toLowerAsciiString(canonU8);
+    if (lower.back() != '\\') {
+      lower.push_back('\\');
+    }
+    auto it = std::upper_bound(snap->rootsLower.begin(), snap->rootsLower.end(), lower);
+    if (it != snap->rootsLower.begin()) {
+      --it;
+      if (lower.size() >= it->size() &&
+          std::memcmp(lower.data(), it->data(), it->size()) == 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+private:
+  static void collectSourceDirs(const RedirectionTree::NodeT* node, Snapshot& out)
+  {
+    if (!node) {
+      return;
+    }
+    const auto& lt = node->data().linkTarget;
+    if (!lt.empty()) {
+      std::string_view sv(lt.c_str(), lt.size());
+      if (!isPureAscii(sv)) {
+        out.hasNonAsciiRoot = true;
+        return;
+      }
+      if (!node->isDirectory()) {
+        const std::size_t slash = sv.find_last_of("\\/");
+        if (slash != std::string_view::npos) {
+          sv = sv.substr(0, slash + 1);
+        }
+      }
+      if (!sv.empty()) {
+        std::string dirLower;
+        dirLower.reserve(sv.size() + 1);
+        for (char ch : sv) {
+          unsigned char c = static_cast<unsigned char>(ch);
+          if (c == '/')
+            c = '\\';
+          if (c == '\\' && !dirLower.empty() && dirLower.back() == '\\')
+            continue;
+          dirLower.push_back(static_cast<char>(toLowerAsciiByte(c)));
+        }
+        if (!dirLower.empty() && dirLower.back() != '\\') {
+          dirLower.push_back('\\');
+        }
+        if (dirLower.size() >= 3 && dirLower[1] == ':') {
+          out.rootsLower.push_back(std::move(dirLower));
+        }
+      }
+    }
+    for (auto it = node->filesBegin(); it != node->filesEnd(); ++it) {
+      const RedirectionTree::NodeT* child = it->second.get().get();
+      if (child) {
+        collectSourceDirs(child, out);
+        if (out.hasNonAsciiRoot) {
+          return;
+        }
+      }
+    }
+  }
+
+  static void finalizeRoots(Snapshot& out)
+  {
+    if (out.hasNonAsciiRoot || out.rootsLower.empty()) {
+      return;
+    }
+    std::sort(out.rootsLower.begin(), out.rootsLower.end());
+    std::vector<std::string> minimal;
+    minimal.reserve(out.rootsLower.size());
+    for (auto& r : out.rootsLower) {
+      if (!minimal.empty()) {
+        const std::string& prev = minimal.back();
+        if (r.size() >= prev.size() &&
+            std::memcmp(r.data(), prev.data(), prev.size()) == 0) {
+          continue;
+        }
+      }
+      if (r.size() >= 2 && r[0] >= 'a' && r[0] <= 'z' && r[1] == ':') {
+        out.driveMask |= (1u << static_cast<unsigned>(r[0] - 'a'));
+      }
+      minimal.push_back(std::move(r));
+    }
+    out.rootsLower = std::move(minimal);
+  }
+
+  mutable std::shared_mutex m_mutex;
+  std::shared_ptr<const Snapshot> m_snap;
 };
 
 // Cross-process + process-local cache invalidation helper for any mutating file/dir operation.
@@ -1386,6 +1640,10 @@ inline void notifyPathMutated(const HookContext* ctx,
         PhysicalRootCache::instance().invalidateIfUnder(physicalPathW);
       }
       ctx->redirectionTable().bumpPhysRootEpoch();
+      if (physicalPathW && physicalPathW[0] &&
+          MappedSourceRootFilter::instance().couldBeMappedSource(ctx, physicalPathW)) {
+        ctx->redirectionTable().bumpPhysicalWriteStatEpoch();
+      }
     }
   } else if (!wasRerouted && physicalPathW && physicalPathW[0]) {
     PhysicalRootCache::instance().invalidateIfUnder(physicalPathW);
