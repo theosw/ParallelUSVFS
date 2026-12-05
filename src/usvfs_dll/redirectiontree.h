@@ -33,6 +33,54 @@ namespace shared
   static const TreeFlags FLAG_CREATETARGET = FLAG_FIRSTUSERFLAG + 0x00;
 }
 
+struct CachedFileStat
+{
+  std::uint64_t creationTime   = 0;
+  std::uint64_t lastAccessTime = 0;
+  std::uint64_t lastWriteTime  = 0;
+  std::uint64_t endOfFile      = 0;
+  std::uint32_t attributes     = 0;
+  std::atomic<std::uint32_t> valid{0};
+
+  CachedFileStat() noexcept = default;
+
+  CachedFileStat(const CachedFileStat& o) noexcept
+      : creationTime(o.creationTime), lastAccessTime(o.lastAccessTime),
+        lastWriteTime(o.lastWriteTime), endOfFile(o.endOfFile),
+        attributes(o.attributes), valid(o.valid.load(std::memory_order_acquire))
+  {}
+
+  CachedFileStat& operator=(const CachedFileStat& o) noexcept
+  {
+    if (this != &o) {
+      valid.store(0u, std::memory_order_release);
+      creationTime   = o.creationTime;
+      lastAccessTime = o.lastAccessTime;
+      lastWriteTime  = o.lastWriteTime;
+      endOfFile      = o.endOfFile;
+      attributes     = o.attributes;
+      valid.store(o.valid.load(std::memory_order_acquire), std::memory_order_release);
+    }
+    return *this;
+  }
+
+  bool isValid() const noexcept
+  {
+    return valid.load(std::memory_order_acquire) != 0;
+  }
+
+  void setValid(bool v) noexcept
+  {
+    valid.store(v ? 1u : 0u, std::memory_order_release);
+  }
+
+  void invalidate() noexcept { valid.store(0u, std::memory_order_release); }
+};
+static_assert(sizeof(CachedFileStat) == 40,
+              "CachedFileStat must be 40 bytes on both x86 and x64");
+static_assert(alignof(CachedFileStat) == 8,
+              "CachedFileStat must be 8-byte aligned on both x86 and x64");
+
 struct RedirectionDataLocal
 {
 
@@ -48,7 +96,7 @@ struct RedirectionData
 
   RedirectionData(const RedirectionData& reference,
                   const shared::VoidAllocatorT& allocator)
-      : linkTarget(reference.linkTarget.c_str(), allocator)
+      : linkTarget(reference.linkTarget.c_str(), allocator), stat(reference.stat)
   {}
 
   RedirectionData(const RedirectionDataLocal& reference,
@@ -60,8 +108,27 @@ struct RedirectionData
       : linkTarget(target, allocator)
   {}
 
-  shared::StringT linkTarget;
+  RedirectionData(std::string_view target, const shared::VoidAllocatorT& allocator)
+      : linkTarget(target.data(), target.size(), allocator)
+  {}
+
+  RedirectionData(char* bulkBuf, std::string_view target,
+                  shared::SegmentManagerT* mgr) noexcept
+      : linkTarget(bulkBuf, target, mgr)
+  {}
+
+  RedirectionData(const RedirectionData&)            = default;
+  RedirectionData(RedirectionData&&)                 = default;
+  RedirectionData& operator=(const RedirectionData&) = default;
+  RedirectionData& operator=(RedirectionData&&)      = default;
+
+  shared::ShmStr linkTarget;
+  CachedFileStat stat{};
 };
+static_assert(sizeof(RedirectionData) == 64,
+              "RedirectionData must be 64 bytes on both x86 and x64");
+static_assert(alignof(RedirectionData) == 8,
+              "RedirectionData must be 8-byte aligned on both x86 and x64");
 
 std::ostream& operator<<(std::ostream& stream, const RedirectionData& data);
 
@@ -69,7 +136,17 @@ template <>
 inline void shared::dataAssign<RedirectionData>(RedirectionData& destination,
                                                 const RedirectionData& source)
 {
+  destination.stat.invalidate();
   destination.linkTarget.assign(source.linkTarget.c_str());
+  destination.stat = source.stat;
+}
+
+template <>
+inline void shared::dataAssignView<RedirectionData>(RedirectionData& destination,
+                                                    std::string_view source)
+{
+  destination.stat.invalidate();
+  destination.linkTarget.assign(source.data(), source.size());
 }
 
 template <>

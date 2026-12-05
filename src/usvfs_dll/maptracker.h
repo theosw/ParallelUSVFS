@@ -1,5 +1,6 @@
 #pragma once
 
+#include "fast_runtime.h"
 #include "hookcallcontext.h"
 #include "hookcontext.h"
 #include "stringcast.h"
@@ -45,7 +46,7 @@ class MapTracker
 public:
   std::wstring lookup(const std::wstring& fromPath) const
   {
-    if (!fromPath.empty()) {
+    if (!fromPath.empty() && m_size.load(std::memory_order_acquire) != 0) {
       std::shared_lock<std::shared_mutex> lock(m_mutex);
       auto find = m_map.find(fromPath);
       if (find != m_map.end())
@@ -56,7 +57,7 @@ public:
 
   bool contains(const std::wstring& fromPath) const
   {
-    if (!fromPath.empty()) {
+    if (!fromPath.empty() && m_size.load(std::memory_order_acquire) != 0) {
       std::shared_lock<std::shared_mutex> lock(m_mutex);
       auto find = m_map.find(fromPath);
       if (find != m_map.end())
@@ -65,12 +66,18 @@ public:
     return false;
   }
 
+  bool empty() const noexcept
+  {
+    return m_size.load(std::memory_order_acquire) == 0;
+  }
+
   void insert(const std::wstring& fromPath, const std::wstring& toPath)
   {
     if (fromPath.empty())
       return;
     std::unique_lock<std::shared_mutex> lock(m_mutex);
     m_map[fromPath] = toPath;
+    m_size.store(m_map.size(), std::memory_order_release);
   }
 
   bool erase(const std::wstring& fromPath)
@@ -78,11 +85,15 @@ public:
     if (fromPath.empty())
       return false;
     std::unique_lock<std::shared_mutex> lock(m_mutex);
-    return m_map.erase(fromPath);
+    const bool erased = m_map.erase(fromPath) > 0;
+    if (erased)
+      m_size.store(m_map.size(), std::memory_order_release);
+    return erased;
   }
 
 private:
   mutable std::shared_mutex m_mutex;
+  std::atomic<std::size_t> m_size{0};
   std::unordered_map<std::wstring, std::wstring> m_map;
 };
 
@@ -93,10 +104,13 @@ class RerouteW
 {
   std::wstring m_Buffer{};
   std::wstring m_RealPath{};
+  std::string m_RealPathUtf8{};
   bool m_Rerouted{false};
   LPCWSTR m_FileName{nullptr};
   bool m_PathCreated{false};
   bool m_NewReroute{false};
+  bool m_ParentIsVirtualDir{false};
+  CachedFileStat m_CachedStat{};
 
   RedirectionTree::NodePtrT m_FileNode;
 
@@ -105,8 +119,12 @@ public:
 
   RerouteW(RerouteW&& reference)
       : m_Buffer(std::move(reference.m_Buffer)),
-        m_RealPath(std::move(reference.m_RealPath)), m_Rerouted(reference.m_Rerouted),
-        m_PathCreated(reference.m_PathCreated), m_NewReroute(reference.m_NewReroute),
+        m_RealPath(std::move(reference.m_RealPath)),
+        m_RealPathUtf8(std::move(reference.m_RealPathUtf8)),
+        m_Rerouted(reference.m_Rerouted), m_PathCreated(reference.m_PathCreated),
+        m_NewReroute(reference.m_NewReroute),
+        m_ParentIsVirtualDir(reference.m_ParentIsVirtualDir),
+        m_CachedStat(reference.m_CachedStat),
         m_FileNode(std::move(reference.m_FileNode))
   {
     m_FileName           = reference.m_FileName != nullptr ? m_Buffer.c_str() : nullptr;
@@ -115,13 +133,16 @@ public:
 
   RerouteW& operator=(RerouteW&& reference)
   {
-    m_Buffer      = std::move(reference.m_Buffer);
-    m_RealPath    = std::move(reference.m_RealPath);
-    m_Rerouted    = reference.m_Rerouted;
-    m_PathCreated = reference.m_PathCreated;
-    m_NewReroute  = reference.m_NewReroute;
-    m_FileName    = reference.m_FileName != nullptr ? m_Buffer.c_str() : nullptr;
-    m_FileNode    = std::move(reference.m_FileNode);
+    m_Buffer             = std::move(reference.m_Buffer);
+    m_RealPath           = std::move(reference.m_RealPath);
+    m_RealPathUtf8       = std::move(reference.m_RealPathUtf8);
+    m_Rerouted           = reference.m_Rerouted;
+    m_PathCreated        = reference.m_PathCreated;
+    m_NewReroute         = reference.m_NewReroute;
+    m_ParentIsVirtualDir = reference.m_ParentIsVirtualDir;
+    m_CachedStat         = reference.m_CachedStat;
+    m_FileName           = reference.m_FileName != nullptr ? m_Buffer.c_str() : nullptr;
+    m_FileNode           = std::move(reference.m_FileNode);
     return *this;
   }
 
@@ -132,9 +153,22 @@ public:
 
   const std::wstring& buffer() const { return m_Buffer; }
 
+  const std::wstring& realPath() const { return m_RealPath; }
+
+  const std::string& realPathUtf8() const { return m_RealPathUtf8; }
+
   bool wasRerouted() const { return m_Rerouted; }
 
   bool newReroute() const { return m_NewReroute; }
+
+  bool parentIsVirtualDir() const { return m_ParentIsVirtualDir; }
+
+  const CachedFileStat& cachedStat() const { return m_CachedStat; }
+
+  bool isDirectoryNode() const
+  {
+    return m_FileNode.get() != nullptr && m_FileNode->isDirectory();
+  }
 
   void insertMapping(const HookContext::Ptr& context, bool directory = false)
   {
@@ -161,6 +195,8 @@ public:
 
       k32DeleteTracker.erase(m_RealPath);
     }
+    StatDirtyCache::instance().markDirtyW(m_RealPath.c_str());
+    notifyPathMutated(context.get(), m_RealPathUtf8, m_FileName, true, true);
   }
 
   void removeMapping(const HookContext::ConstPtr& readContext, bool directory = false)
@@ -219,6 +255,12 @@ public:
     if (addToDelete && !dontAddToDelete) {
       k32DeleteTracker.insert(m_RealPath, m_FileName);
     }
+    if (m_FileNode.get()) {
+      m_FileNode->mutableData().stat.invalidate();
+    }
+    StatDirtyCache::instance().markDirtyW(m_RealPath.c_str());
+    notifyPathMutated(readContext.get(), m_RealPathUtf8, m_FileName, wasRerouted(),
+                      true);
   }
 
   static bool createFakePath(fs::path path, LPSECURITY_ATTRIBUTES securityAttributes)
@@ -397,8 +439,16 @@ public:
     RerouteW result;
 
     if (interestingPath(inPath) && callContext.active()) {
-      const auto& lookupPath = canonizePath(absolutePath(inPath));
-      result.m_RealPath      = lookupPath.wstring();
+      bool usedFast =
+          !isFastRuntimeDisabled() &&
+          fastCanonicalizePathW(inPath, result.m_RealPath, result.m_RealPathUtf8);
+      fs::path lookupPath;
+      if (!usedFast) {
+        lookupPath       = canonizePath(absolutePath(inPath));
+        result.m_RealPath = lookupPath.wstring();
+        result.m_RealPathUtf8 =
+            wideToUtf8FastRuntime(result.m_RealPath.c_str(), result.m_RealPath.size());
+      }
 
       result.m_Buffer = k32DeleteTracker.lookup(result.m_RealPath);
       bool found      = !result.m_Buffer.empty();
@@ -410,15 +460,26 @@ public:
       } else {
         const RedirectionTreeContainer& table =
             inverse ? context->inverseTable() : context->redirectionTable();
-        result.m_FileNode = table->findNode(lookupPath);
+        if (!isFastRuntimeDisabled()) {
+          result.m_FileNode =
+              table->findNodeView(result.m_RealPathUtf8, &result.m_ParentIsVirtualDir);
+        } else {
+          result.m_FileNode =
+              table->findNode(usedFast ? fs::path(result.m_RealPath) : lookupPath);
+        }
 
         if (result.m_FileNode.get() && (!result.m_FileNode->data().linkTarget.empty() ||
                                         result.m_FileNode->isDirectory())) {
           if (!result.m_FileNode->data().linkTarget.empty()) {
-            result.m_Buffer = shared::string_cast<std::wstring>(
-                result.m_FileNode->data().linkTarget.c_str(), shared::CodePage::UTF8);
+            const auto& lt = result.m_FileNode->data().linkTarget;
+            result.m_Buffer =
+                shared::string_cast<std::wstring>(lt.c_str(), shared::CodePage::UTF8);
           } else {
             result.m_Buffer = result.m_FileNode->path().wstring();
+          }
+          if (!inverse && !isStatCacheDisabled() &&
+              result.m_FileNode->data().stat.isValid()) {
+            result.m_CachedStat = result.m_FileNode->data().stat;
           }
           found = true;
         }
@@ -561,6 +622,19 @@ public:
     };
     Open open = Open::existing;
 
+    // Fast path for OPEN_EXISTING: avoids the redundant hook_GetFileAttributesW kernel
+    // syscall + second RerouteW::create SHM walk on every file open.
+    if (dwCreationDisposition == OPEN_EXISTING && !isFastRuntimeDisabled()) {
+      m_reroute = RerouteW::create(context, callContext, lpFileName);
+      if (m_reroute.wasRerouted() && m_reroute.isDirectoryNode()) {
+        m_isDir = true;
+        if (pathIsDirectory(lpFileName)) {
+          m_reroute = RerouteW::noReroute(lpFileName);
+        }
+      }
+      return true;
+    }
+
     // Notice since we are calling our patched GetFileAttributesW here this will also
     // check virtualized paths
     DWORD virtAttr = GetFileAttributesW(lpFileName);
@@ -673,6 +747,8 @@ public:
   bool isDir() const { return m_isDir; }
   bool newReroute() const { return m_reroute.newReroute(); }
   bool wasRerouted() const { return m_reroute.wasRerouted(); }
+  bool parentIsVirtualDir() const { return m_reroute.parentIsVirtualDir(); }
+  const std::string& realPathUtf8() const { return m_reroute.realPathUtf8(); }
   LPCWSTR fileName() const { return m_reroute.fileName(); }
 
   void insertMapping(const HookContext::Ptr& context, bool directory = false)

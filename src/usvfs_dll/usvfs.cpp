@@ -19,6 +19,8 @@ You should have received a copy of the GNU General Public License
 along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 */
 #include "usvfs.h"
+#include "bulk_scan.h"
+#include "hookcallcontext.h"
 #include "hookmanager.h"
 #include "loghelpers.h"
 #include "redirectiontree.h"
@@ -34,7 +36,15 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 
 // note that there's a mix of boost and std filesystem stuff in this file and
 // that they're not completely compatible
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <filesystem>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace bfs = boost::filesystem;
 namespace ush = usvfs::shared;
@@ -469,8 +479,12 @@ BOOL WINAPI usvfsConnectVFS(const usvfsParameters* params)
   }
 }
 
+static void flushPendingLinks();
+static void clearPendingLinks();
+
 void WINAPI usvfsDisconnectVFS()
 {
+  clearPendingLinks();
   if (spdlog::get("usvfs").get() == nullptr) {
     // create temporary logger so we don't get null-pointer exceptions
     spdlog::create<spdlog::sinks::null_sink_mt>("usvfs");
@@ -570,8 +584,9 @@ BOOL WINAPI usvfsGetVFSProcessList2(size_t* count, DWORD** buffer)
 
 void WINAPI usvfsClearVirtualMappings()
 {
-  context->redirectionTable()->clear();
-  context->inverseTable()->clear();
+  clearPendingLinks();
+  context->redirectionTable().clear();
+  context->inverseTable().clear();
 }
 
 /// ensure the specified path exists. If a physical path of the same name
@@ -649,8 +664,7 @@ static bool fileNameInSkipDirectories(const std::string& directoryNameUtf8,
   return false;
 }
 
-BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
-                                 unsigned int flags)
+static BOOL virtualLinkFileSync(LPCWSTR source, LPCWSTR destination, unsigned int flags)
 {
   // TODO difference between winapi and ntdll api regarding system32 vs syswow64
   // (and other windows links?)
@@ -701,6 +715,7 @@ BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
   }
 }
 
+
 /**
  * @brief extract the flags relevant to redirection
  */
@@ -713,8 +728,8 @@ static usvfs::shared::TreeFlags convertRedirectionFlags(unsigned int flags)
   return result;
 }
 
-BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
-                                            unsigned int flags)
+static BOOL virtualLinkDirectoryStaticSync(LPCWSTR source, LPCWSTR destination,
+                                           unsigned int flags)
 {
   // TODO change notification not yet implemented
   try {
@@ -765,9 +780,9 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
               continue;
             }
 
-            usvfsVirtualLinkDirectoryStatic((sourceW + file.fileName).c_str(),
-                                            (destinationW + file.fileName).c_str(),
-                                            flags);
+            virtualLinkDirectoryStaticSync((sourceW + file.fileName).c_str(),
+                                           (destinationW + file.fileName).c_str(),
+                                           flags);
           }
         } else {
           const auto nameU8 =
@@ -814,6 +829,899 @@ BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
   }
 }
 
+namespace
+{
+
+using usvfs::bulk::iequalsFast;
+using usvfs::bulk::ScannedDir;
+using usvfs::bulk::ScannedFile;
+using usvfs::bulk::ScannedRoot;
+using usvfs::bulk::scanDirectoryTree;
+using usvfs::bulk::skipDirFast;
+using usvfs::bulk::skipSuffixFast;
+using usvfs::bulk::toLowerAscii;
+using usvfs::bulk::wideToUtf8Fast;
+
+struct PendingLinkOp
+{
+  bool isDir;
+  std::wstring source;
+  std::wstring destination;
+  unsigned int flags;
+};
+
+std::mutex g_pendingMutex;
+std::vector<PendingLinkOp> g_pendingLinks;
+
+bool isParallelLinkDisabled()
+{
+  static const bool disabled = []() {
+    wchar_t buf[8]{};
+    DWORD n = ::GetEnvironmentVariableW(L"USVFS_NO_PARALLEL_LINK", buf, 8);
+    return n > 0 && buf[0] == L'1';
+  }();
+  return disabled;
+}
+
+void insertScannedDirIntoTree(usvfs::RedirectionTreeContainer& table,
+                              usvfs::RedirectionTreeContainer& invTable,
+                              usvfs::RedirectionTree::NodeT* parentNode,
+                              const std::string& destPrefixU8, const ScannedDir& dir,
+                              usvfs::shared::TreeFlags dirFlags, bool overwriteDir,
+                              std::string& tmpTarget, bool filterSkips,
+                              const std::vector<std::string>& skipDirs,
+                              const std::vector<std::string>& skipSuffixes)
+{
+  const bool checkInv = dir.hasInverseFiles;
+  for (const ScannedFile& sf : dir.files) {
+    if (filterSkips && skipSuffixFast(sf.nameU8, skipSuffixes)) {
+      continue;
+    }
+    tmpTarget.clear();
+    tmpTarget.append(dir.sourcePrefixU8);
+    tmpTarget.append(sf.nameU8);
+    auto* fnode = table.addDirectFile(parentNode, sf.nameU8, tmpTarget, 0, true);
+    if (fnode) {
+      fnode->mutableData().stat = sf.stat;
+    }
+
+    if (checkInv && shouldAddToInverseTree(sf.nameU8)) {
+      invTable.addFile(bfs::path(tmpTarget),
+                       usvfs::RedirectionDataLocal(destPrefixU8 + sf.nameU8), true);
+    }
+  }
+
+  for (const ScannedDir& sub : dir.subdirs) {
+    if (filterSkips && skipDirFast(sub.nameU8, skipDirs)) {
+      continue;
+    }
+    usvfs::RedirectionTree::NodeT* childNode = table.addOrGetDirectDirectory(
+        parentNode, sub.nameU8, sub.sourcePrefixU8, dirFlags, overwriteDir);
+    if (childNode && (overwriteDir || !childNode->data().stat.isValid())) {
+      childNode->mutableData().stat = sub.stat;
+    }
+    if (sub.hasInverseFiles) {
+      std::string subDestPrefixU8;
+      subDestPrefixU8.reserve(destPrefixU8.size() + sub.nameU8.size() + 1);
+      subDestPrefixU8.append(destPrefixU8);
+      subDestPrefixU8.append(sub.nameU8);
+      subDestPrefixU8.push_back('\\');
+      insertScannedDirIntoTree(table, invTable, childNode, subDestPrefixU8, sub,
+                               dirFlags, overwriteDir, tmpTarget, filterSkips, skipDirs,
+                               skipSuffixes);
+    } else {
+      insertScannedDirIntoTree(table, invTable, childNode, destPrefixU8, sub, dirFlags,
+                               overwriteDir, tmpTarget, filterSkips, skipDirs,
+                               skipSuffixes);
+    }
+  }
+}
+
+// Fast RAM pre-merge for consecutive same-destination mod directory links:
+// deduplicates overwrites and sorts children in exact CILess order before touching SHM,
+// so SHM population uses O(1) sorted append with zero lower_bound searches or overwrite churn.
+struct FastCIHash
+{
+  std::size_t operator()(std::string_view s) const noexcept
+  {
+    std::size_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+      h ^= toLowerAscii(c);
+      h *= 1099511628211ULL;
+    }
+    return h;
+  }
+};
+
+struct FastCIEq
+{
+  bool operator()(std::string_view a, std::string_view b) const noexcept
+  {
+    return iequalsFast(a, b);
+  }
+};
+
+struct FastCILess
+{
+  bool operator()(std::string_view a, std::string_view b) const noexcept
+  {
+    const std::size_t n = std::min(a.size(), b.size());
+    for (std::size_t i = 0; i < n; ++i) {
+      const unsigned char ca = static_cast<unsigned char>(a[i]);
+      const unsigned char cb = static_cast<unsigned char>(b[i]);
+      if (ca == cb)
+        continue;
+      if ((ca | cb) >= 0x80) {
+        const int r = _strnicmp(a.data() + i, b.data() + i, n - i);
+        if (r != 0)
+          return r < 0;
+        return a.size() < b.size();
+      }
+      const unsigned char la = toLowerAscii(ca);
+      const unsigned char lb = toLowerAscii(cb);
+      if (la != lb)
+        return la < lb;
+    }
+    return a.size() < b.size();
+  }
+};
+
+struct MergedDir;
+struct MergedChild
+{
+  std::string_view name;
+  std::string_view targetName;
+  const std::string* srcPrefix   = nullptr;
+  usvfs::shared::TreeFlags flags = 0;
+  usvfs::CachedFileStat stat{};
+  bool isDir        = false;
+  bool overwriteDir = false;
+  bool isInverse    = false;
+  std::unique_ptr<MergedDir> sub;
+};
+
+struct MergedDir
+{
+  std::unordered_map<std::string_view, MergedChild, FastCIHash, FastCIEq> map;
+  std::vector<MergedChild*> sorted;
+  bool hasInverseFiles = false;
+};
+
+void mergeScannedDir(MergedDir& dst, const ScannedDir& src,
+                     usvfs::shared::TreeFlags dirFlags, bool overwriteDir,
+                     bool filterSkips, const std::vector<std::string>& skipDirs,
+                     const std::vector<std::string>& skipSuffixes)
+{
+  const bool checkInv = src.hasInverseFiles;
+  for (const ScannedFile& sf : src.files) {
+    const std::string_view nv(sf.nameU8);
+    if (filterSkips && skipSuffixFast(nv, skipSuffixes)) {
+      continue;
+    }
+    const bool inv = checkInv && shouldAddToInverseTree(nv);
+    if (inv) {
+      dst.hasInverseFiles = true;
+    }
+    auto [it, inserted] = dst.map.try_emplace(nv);
+    MergedChild& c      = it->second;
+    if (inserted) {
+      c.name = nv;
+    }
+    // Exact addDirectFile(..., overwrite=true) semantics: keeps first map key case,
+    // overwrites target (with winning file's exact case), stat, and flags.
+    c.targetName = nv;
+    c.srcPrefix  = &src.sourcePrefixU8;
+    c.flags      = 0;
+    c.stat       = sf.stat;
+    c.isDir      = false;
+    c.isInverse  = inv;
+  }
+  for (const ScannedDir& sub : src.subdirs) {
+    const std::string_view nv(sub.nameU8);
+    if (filterSkips && skipDirFast(nv, skipDirs)) {
+      continue;
+    }
+    auto [it, inserted] = dst.map.try_emplace(nv);
+    MergedChild& c      = it->second;
+    if (inserted) {
+      c.name         = nv;
+      c.srcPrefix    = &sub.sourcePrefixU8;
+      c.flags        = static_cast<usvfs::shared::TreeFlags>(dirFlags | ush::FLAG_DIRECTORY);
+      c.stat         = sub.stat;
+      c.isDir        = true;
+      c.overwriteDir = overwriteDir;
+      c.sub          = std::make_unique<MergedDir>();
+    } else {
+      if (overwriteDir) {
+        c.srcPrefix    = &sub.sourcePrefixU8;
+        c.flags        = static_cast<usvfs::shared::TreeFlags>(dirFlags | ush::FLAG_DIRECTORY);
+        c.stat         = sub.stat;
+        c.overwriteDir = true;
+      }
+      if (!c.sub) {
+        c.sub = std::make_unique<MergedDir>();
+      }
+    }
+    mergeScannedDir(*c.sub, sub, dirFlags, overwriteDir, filterSkips, skipDirs,
+                    skipSuffixes);
+    if (c.sub->hasInverseFiles) {
+      dst.hasInverseFiles = true;
+    }
+  }
+}
+
+struct DirMergeSource
+{
+  const ScannedDir* src             = nullptr;
+  usvfs::shared::TreeFlags dirFlags = 0;
+  bool overwriteDir                 = false;
+  bool filterSkips                  = false;
+};
+
+void sortMergedDir(MergedDir& dir)
+{
+  dir.sorted.clear();
+  dir.sorted.reserve(dir.map.size());
+  for (auto& kv : dir.map) {
+    dir.sorted.push_back(&kv.second);
+  }
+  std::sort(dir.sorted.begin(), dir.sorted.end(),
+            [](const MergedChild* a, const MergedChild* b) {
+              return FastCILess{}(a->name, b->name);
+            });
+  for (MergedChild* c : dir.sorted) {
+    if (c->sub) {
+      sortMergedDir(*c->sub);
+    }
+  }
+}
+
+void countMergedDirStats(const MergedDir& dir, std::size_t& nodes,
+                         std::size_t& strBytes, std::size_t& entries) noexcept
+{
+  entries += dir.sorted.size();
+  nodes += dir.sorted.size();
+  for (const MergedChild* c : dir.sorted) {
+    if (c->sub) {
+      strBytes +=
+          (c->name.size() + 1) + (c->srcPrefix ? (c->srcPrefix->size() + 1) : 0);
+      if (!c->isDir && c->srcPrefix) {
+        strBytes += c->srcPrefix->size() + c->targetName.size() + 1;
+      }
+      countMergedDirStats(*c->sub, nodes, strBytes, entries);
+    } else {
+      strBytes += (c->name.size() + 1) +
+                  (c->srcPrefix ? (c->srcPrefix->size() + c->targetName.size() + 1) : 0);
+    }
+  }
+}
+
+void emitMergedDirToShm(usvfs::RedirectionTreeContainer& table,
+                        usvfs::RedirectionTreeContainer& invTable,
+                        usvfs::RedirectionTree::NodeT* parentNode,
+                        const std::string& destPrefixU8, const MergedDir& dir,
+                        bool parentIsEmpty, std::string& tmpTarget)
+{
+  if (parentIsEmpty && !dir.sorted.empty()) {
+    table.reserveBulkChildren(parentNode, dir.sorted.size());
+  }
+  for (const MergedChild* c : dir.sorted) {
+    if (c->sub) {
+      usvfs::RedirectionTree::NodeT* childNode = nullptr;
+      if (parentIsEmpty) {
+        childNode =
+            table.appendDirectDirectory(parentNode, c->name, *c->srcPrefix, c->flags);
+      } else {
+        childNode = table.addOrGetDirectDirectory(parentNode, c->name, *c->srcPrefix,
+                                                  c->flags, c->overwriteDir);
+      }
+      if (childNode && (parentIsEmpty || c->overwriteDir || !childNode->data().stat.isValid())) {
+        childNode->mutableData().stat = c->stat;
+      }
+      if (!c->isDir) {
+        // File overwrote an earlier directory of the same name; preserve exact file target/flags
+        tmpTarget.clear();
+        tmpTarget.append(*c->srcPrefix);
+        tmpTarget.append(c->targetName);
+        auto* fnode = table.addDirectFile(parentNode, c->name, tmpTarget, c->flags, true);
+        if (fnode) {
+          fnode->mutableData().stat = c->stat;
+        }
+      }
+      if (c->sub->hasInverseFiles) {
+        std::string subDest;
+        subDest.reserve(destPrefixU8.size() + c->name.size() + 1);
+        subDest.append(destPrefixU8);
+        subDest.append(c->name);
+        subDest.push_back('\\');
+        emitMergedDirToShm(table, invTable, childNode, subDest, *c->sub,
+                           parentIsEmpty || childNode->numNodes() == 0, tmpTarget);
+      } else {
+        emitMergedDirToShm(table, invTable, childNode, destPrefixU8, *c->sub,
+                           parentIsEmpty || childNode->numNodes() == 0, tmpTarget);
+      }
+    } else {
+      tmpTarget.clear();
+      tmpTarget.append(*c->srcPrefix);
+      tmpTarget.append(c->targetName);
+      usvfs::RedirectionTree::NodeT* fnode = nullptr;
+      if (parentIsEmpty) {
+        fnode = table.appendDirectFile(parentNode, c->name, tmpTarget, c->flags);
+      } else {
+        fnode = table.addDirectFile(parentNode, c->name, tmpTarget, c->flags, true);
+      }
+      if (fnode) {
+        fnode->mutableData().stat = c->stat;
+      }
+      if (c->isInverse) {
+        invTable.addFile(
+            bfs::path(tmpTarget),
+            usvfs::RedirectionDataLocal(destPrefixU8 + std::string(c->targetName)),
+            true);
+      }
+    }
+  }
+}
+
+struct AsyncFreeBag
+{
+  HMODULE pinnedDll = nullptr;
+  std::vector<std::unique_ptr<MergedDir>> merged;
+  std::vector<ScannedRoot> scanned;
+  std::vector<PendingLinkOp> ops;
+};
+
+DWORD WINAPI asyncFreeThreadProc(LPVOID param)
+{
+  std::unique_ptr<AsyncFreeBag> bag(static_cast<AsyncFreeBag*>(param));
+  HMODULE mod = bag->pinnedDll;
+  bag.reset();
+  if (mod) {
+    ::FreeLibraryAndExitThread(mod, 0);
+  }
+  return 0;
+}
+
+void deferFreeOffCriticalPath(std::vector<std::unique_ptr<MergedDir>>& merged,
+                              std::vector<ScannedRoot>& scanned,
+                              std::vector<PendingLinkOp>& ops)
+{
+  HMODULE selfMod = nullptr;
+  if (!::GetModuleHandleExW(
+          GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+          reinterpret_cast<LPCWSTR>(&asyncFreeThreadProc), &selfMod)) {
+    return;
+  }
+  auto* bag      = new AsyncFreeBag();
+  bag->pinnedDll = selfMod;
+  bag->merged    = std::move(merged);
+  bag->scanned   = std::move(scanned);
+  bag->ops       = std::move(ops);
+  HANDLE hTh     = ::CreateThread(nullptr, 0, asyncFreeThreadProc, bag, 0, nullptr);
+  if (hTh) {
+    ::CloseHandle(hTh);
+  } else {
+    delete bag;
+    ::FreeLibrary(selfMod);
+  }
+}
+
+}  // namespace
+
+static void clearPendingLinks()
+{
+  std::scoped_lock lk(g_pendingMutex);
+  g_pendingLinks.clear();
+}
+
+static void flushPendingLinks()
+{
+  std::vector<PendingLinkOp> ops;
+  {
+    std::scoped_lock lk(g_pendingMutex);
+    if (g_pendingLinks.empty()) {
+      return;
+    }
+    ops.swap(g_pendingLinks);
+  }
+  if (!context) {
+    return;
+  }
+
+  const auto t0           = std::chrono::steady_clock::now();
+  const auto skipDirs     = context->skipDirectories();
+  const auto skipSuffixes = context->skipFileSuffixes();
+
+  std::vector<std::size_t> dirIndices;
+  dirIndices.reserve(ops.size());
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    if (ops[i].isDir) {
+      dirIndices.push_back(i);
+    }
+  }
+
+  std::vector<ScannedRoot> scanned(ops.size());
+  if (!dirIndices.empty()) {
+    const unsigned int hw = std::thread::hardware_concurrency();
+    const std::size_t numThreads = std::min<std::size_t>(
+        dirIndices.size(), std::clamp<std::size_t>(hw ? hw : 8, 4, 16));
+    std::atomic<std::size_t> nextWork{0};
+    auto worker = [&]() {
+      for (;;) {
+        const std::size_t slot = nextWork.fetch_add(1, std::memory_order_relaxed);
+        if (slot >= dirIndices.size()) {
+          break;
+        }
+        const std::size_t idx = dirIndices[slot];
+        const auto& op        = ops[idx];
+        ScannedRoot sr;
+        sr.valid = true;
+        std::string srcPrefixU8 =
+            wideToUtf8Fast(op.source.c_str(), static_cast<int>(op.source.size()));
+        srcPrefixU8.push_back('\\');
+        scanDirectoryTree(
+            op.source, srcPrefixU8, skipDirs, skipSuffixes,
+            [](std::string_view name) { return shouldAddToInverseTree(name); }, sr.root,
+            sr.nodeCount, sr.stringBytes);
+        scanned[idx] = std::move(sr);
+      }
+    };
+
+    if (numThreads <= 1) {
+      worker();
+    } else {
+      std::vector<std::thread> threads;
+      threads.reserve(numThreads);
+      for (std::size_t t = 0; t < numThreads; ++t) {
+        threads.emplace_back(worker);
+      }
+      for (auto& th : threads) {
+        th.join();
+      }
+    }
+  }
+  const auto tScan = std::chrono::steady_clock::now();
+
+  std::size_t totalNodes    = 0;
+  std::size_t totalStrBytes = 0;
+  for (std::size_t idx : dirIndices) {
+    totalNodes += scanned[idx].nodeCount;
+    totalStrBytes += scanned[idx].stringBytes;
+  }
+
+  auto& table    = context->redirectionTable();
+  auto& invTable = context->inverseTable();
+  if (totalNodes > 256) {
+    const std::size_t headroom = std::clamp<std::size_t>(
+        totalNodes * 16, static_cast<std::size_t>(4) << 20,
+        static_cast<std::size_t>(32) << 20);
+    const std::size_t estBytes = totalNodes * 140 + totalStrBytes + headroom;
+    table.ensureMinSize(estBytes);
+    invTable.ensureMinSize(static_cast<std::size_t>(1024) * 1024);
+  }
+  const auto tPrefault = std::chrono::steady_clock::now();
+  long long mergeMs = 0, emitMs = 0;
+
+  std::unordered_map<std::wstring, usvfs::RedirectionTree::NodeT*> destNodeCache;
+  std::unordered_map<std::wstring, std::string> destPrefixCache;
+  std::string tmpTarget;
+  tmpTarget.reserve(512);
+  const usvfs::RedirectionTree::NodeT* cachedRoot = table.get();
+  std::vector<std::unique_ptr<MergedDir>> keepMergedForAsyncFree;
+
+  for (std::size_t i = 0; i < ops.size(); ++i) {
+    const auto& op = ops[i];
+    if (!op.isDir) {
+      virtualLinkFileSync(op.source.c_str(), op.destination.c_str(), op.flags);
+      if (table.get() != cachedRoot) {
+        destNodeCache.clear();
+        cachedRoot = table.get();
+      }
+      continue;
+    }
+
+    // Group consecutive isDir ops targeting the same destination and pre-merge + sort
+    // in parallel across sharded subtrees before touching SHM.
+    std::size_t runEnd = i + 1;
+    while (runEnd < ops.size() && ops[runEnd].isDir &&
+           ops[runEnd].destination == op.destination) {
+      ++runEnd;
+    }
+    if (runEnd - i >= 4) {
+      auto mergedPtr                         = std::make_unique<MergedDir>();
+      MergedDir& merged                      = *mergedPtr;
+      bool anyValid                          = false;
+      const std::string* lastDestSrc         = nullptr;
+      usvfs::shared::TreeFlags lastDestFlags = 0;
+      bool anyOverwriteDest                  = false;
+      const auto tm0                         = std::chrono::steady_clock::now();
+
+      std::unordered_map<MergedDir*, std::vector<DirMergeSource>> topWork;
+      for (std::size_t j = i; j < runEnd; ++j) {
+        const auto& srj = scanned[j];
+        if (!srj.valid)
+          continue;
+        const usvfs::shared::TreeFlags dfj =
+            ush::FLAG_DIRECTORY | convertRedirectionFlags(ops[j].flags);
+        const bool owj = (ops[j].flags & LINKFLAG_CREATETARGET) != 0;
+        const bool flt = srj.fromPreScan;
+        if (!anyValid || owj) {
+          lastDestSrc   = &srj.root.sourcePrefixU8;
+          lastDestFlags = dfj;
+        }
+        if (owj)
+          anyOverwriteDest = true;
+        anyValid = true;
+
+        const bool checkInv = srj.root.hasInverseFiles;
+        for (const ScannedFile& sf : srj.root.files) {
+          const std::string_view nv(sf.nameU8);
+          if (flt && skipSuffixFast(nv, skipSuffixes))
+            continue;
+          const bool inv = checkInv && shouldAddToInverseTree(nv);
+          if (inv)
+            merged.hasInverseFiles = true;
+          auto [it, inserted] = merged.map.try_emplace(nv);
+          MergedChild& c      = it->second;
+          if (inserted)
+            c.name = nv;
+          c.targetName = nv;
+          c.srcPrefix  = &srj.root.sourcePrefixU8;
+          c.flags      = 0;
+          c.stat       = sf.stat;
+          c.isDir      = false;
+          c.isInverse  = inv;
+        }
+        for (const ScannedDir& sub : srj.root.subdirs) {
+          const std::string_view nv(sub.nameU8);
+          if (flt && skipDirFast(nv, skipDirs))
+            continue;
+          auto [it, inserted] = merged.map.try_emplace(nv);
+          MergedChild& c      = it->second;
+          if (inserted) {
+            c.name         = nv;
+            c.srcPrefix    = &sub.sourcePrefixU8;
+            c.flags        = static_cast<usvfs::shared::TreeFlags>(dfj | ush::FLAG_DIRECTORY);
+            c.stat         = sub.stat;
+            c.isDir        = true;
+            c.overwriteDir = owj;
+            c.sub          = std::make_unique<MergedDir>();
+          } else {
+            if (owj) {
+              c.srcPrefix    = &sub.sourcePrefixU8;
+              c.flags        = static_cast<usvfs::shared::TreeFlags>(dfj | ush::FLAG_DIRECTORY);
+              c.stat         = sub.stat;
+              c.overwriteDir = true;
+            }
+            if (!c.sub)
+              c.sub = std::make_unique<MergedDir>();
+          }
+          topWork[c.sub.get()].push_back(DirMergeSource{&sub, dfj, owj, flt});
+        }
+      }
+
+      if (anyValid) {
+        struct ShardJob
+        {
+          MergedDir* dst = nullptr;
+          std::vector<DirMergeSource> srcs;
+        };
+        std::vector<ShardJob> jobs;
+        jobs.reserve(topWork.size() + 256);
+        std::vector<MergedDir*> shardedParents;
+
+        for (auto& kv : topWork) {
+          MergedDir* topDst = kv.first;
+          auto& srcs        = kv.second;
+          if (srcs.size() >= 32) {
+            shardedParents.push_back(topDst);
+            std::unordered_map<MergedDir*, std::vector<DirMergeSource>> lvl1Work;
+            for (const auto& s : srcs) {
+              const bool checkInv = s.src->hasInverseFiles;
+              for (const ScannedFile& sf : s.src->files) {
+                const std::string_view nv(sf.nameU8);
+                if (s.filterSkips && skipSuffixFast(nv, skipSuffixes))
+                  continue;
+                const bool inv = checkInv && shouldAddToInverseTree(nv);
+                if (inv)
+                  topDst->hasInverseFiles = true;
+                auto [it, inserted] = topDst->map.try_emplace(nv);
+                MergedChild& c      = it->second;
+                if (inserted)
+                  c.name = nv;
+                c.targetName = nv;
+                c.srcPrefix  = &s.src->sourcePrefixU8;
+                c.flags      = 0;
+                c.stat       = sf.stat;
+                c.isDir      = false;
+                c.isInverse  = inv;
+              }
+              for (const ScannedDir& sub : s.src->subdirs) {
+                const std::string_view nv(sub.nameU8);
+                if (s.filterSkips && skipDirFast(nv, skipDirs))
+                  continue;
+                auto [it, inserted] = topDst->map.try_emplace(nv);
+                MergedChild& c      = it->second;
+                if (inserted) {
+                  c.name         = nv;
+                  c.srcPrefix    = &sub.sourcePrefixU8;
+                  c.flags        = static_cast<usvfs::shared::TreeFlags>(s.dirFlags | ush::FLAG_DIRECTORY);
+                  c.stat         = sub.stat;
+                  c.isDir        = true;
+                  c.overwriteDir = s.overwriteDir;
+                  c.sub          = std::make_unique<MergedDir>();
+                } else {
+                  if (s.overwriteDir) {
+                    c.srcPrefix    = &sub.sourcePrefixU8;
+                    c.flags        = static_cast<usvfs::shared::TreeFlags>(s.dirFlags | ush::FLAG_DIRECTORY);
+                    c.stat         = sub.stat;
+                    c.overwriteDir = true;
+                  }
+                  if (!c.sub)
+                    c.sub = std::make_unique<MergedDir>();
+                }
+                lvl1Work[c.sub.get()].push_back(
+                    DirMergeSource{&sub, s.dirFlags, s.overwriteDir, s.filterSkips});
+              }
+            }
+            for (auto& lkv : lvl1Work) {
+              jobs.push_back(ShardJob{lkv.first, std::move(lkv.second)});
+            }
+          } else {
+            jobs.push_back(ShardJob{topDst, std::move(srcs)});
+          }
+        }
+
+        std::sort(jobs.begin(), jobs.end(), [](const ShardJob& a, const ShardJob& b) {
+          return a.srcs.size() > b.srcs.size();
+        });
+
+        const std::size_t nWorkers = std::min<std::size_t>(jobs.size(), 8);
+        std::atomic<std::size_t> nextJob{0};
+        auto runJobs = [&]() {
+          for (;;) {
+            const std::size_t k = nextJob.fetch_add(1, std::memory_order_relaxed);
+            if (k >= jobs.size())
+              break;
+            auto& job = jobs[k];
+            for (const auto& s : job.srcs) {
+              mergeScannedDir(*job.dst, *s.src, s.dirFlags, s.overwriteDir,
+                              s.filterSkips, skipDirs, skipSuffixes);
+            }
+            sortMergedDir(*job.dst);
+          }
+        };
+        if (nWorkers <= 1) {
+          runJobs();
+        } else {
+          std::vector<std::thread> wth;
+          wth.reserve(nWorkers);
+          for (std::size_t t = 0; t < nWorkers; ++t)
+            wth.emplace_back(runJobs);
+          for (auto& th : wth)
+            th.join();
+        }
+
+        for (MergedDir* pd : shardedParents) {
+          pd->sorted.reserve(pd->map.size());
+          for (auto& kv : pd->map) {
+            if (kv.second.sub && kv.second.sub->hasInverseFiles) {
+              pd->hasInverseFiles = true;
+            }
+            pd->sorted.push_back(&kv.second);
+          }
+          std::sort(pd->sorted.begin(), pd->sorted.end(),
+                    [](const MergedChild* a, const MergedChild* b) {
+                      return FastCILess{}(a->name, b->name);
+                    });
+        }
+        merged.sorted.reserve(merged.map.size());
+        for (auto& kv : merged.map) {
+          if (kv.second.sub && kv.second.sub->hasInverseFiles) {
+            merged.hasInverseFiles = true;
+          }
+          merged.sorted.push_back(&kv.second);
+        }
+        std::sort(merged.sorted.begin(), merged.sorted.end(),
+                  [](const MergedChild* a, const MergedChild* b) {
+                    return FastCILess{}(a->name, b->name);
+                  });
+
+        const auto ts1 = std::chrono::steady_clock::now();
+        mergeMs += std::chrono::duration_cast<std::chrono::milliseconds>(ts1 - tm0).count();
+
+        std::size_t mergedNodeCount = 0;
+        std::size_t mergedStrBytes  = 0;
+        std::size_t mergedEntries   = 0;
+        countMergedDirStats(merged, mergedNodeCount, mergedStrBytes, mergedEntries);
+
+        for (;;) {
+          try {
+            if (table.get() != cachedRoot) {
+              destNodeCache.clear();
+              cachedRoot = table.get();
+            }
+            if (!assertPathExists(table, op.destination.c_str())) {
+              break;
+            }
+            auto added = table.addDirectory(
+                op.destination, usvfs::RedirectionDataLocal(*lastDestSrc), lastDestFlags,
+                anyOverwriteDest);
+            if (table.get() != cachedRoot) {
+              destNodeCache.clear();
+              cachedRoot = table.get();
+            }
+            usvfs::RedirectionTree::NodeT* destNode = added.get().get();
+            if (!destNode) {
+              destNode = table->findNode(bfs::path(op.destination)).get().get();
+            }
+            if (!destNode) {
+              break;
+            }
+            destNodeCache[op.destination] = destNode;
+            auto itPref                   = destPrefixCache.find(op.destination);
+            if (itPref == destPrefixCache.end()) {
+              std::string dp = wideToUtf8Fast(op.destination.c_str(),
+                                              static_cast<int>(op.destination.size()));
+              dp.push_back('\\');
+              itPref = destPrefixCache.emplace(op.destination, std::move(dp)).first;
+            }
+            const bool emptyDest = (destNode->numNodes() == 0);
+            if (emptyDest) {
+              table.beginBulkNodes(mergedNodeCount, mergedStrBytes + 4096, mergedEntries);
+            }
+            emitMergedDirToShm(table, invTable, destNode, itPref->second, merged,
+                               emptyDest, tmpTarget);
+            table.endBulkNodes();
+            break;
+          } catch (const bip::bad_alloc&) {
+            table.endBulkNodes();
+            table.grow();
+            destNodeCache.clear();
+            cachedRoot = table.get();
+          }
+        }
+        const auto te1 = std::chrono::steady_clock::now();
+        emitMs += std::chrono::duration_cast<std::chrono::milliseconds>(te1 - ts1).count();
+      }
+      keepMergedForAsyncFree.push_back(std::move(mergedPtr));
+      i = runEnd - 1;
+      continue;
+    }
+
+    const auto& sr = scanned[i];
+    if (!sr.valid) {
+      continue;
+    }
+
+    const usvfs::shared::TreeFlags dirFlags =
+        ush::FLAG_DIRECTORY | convertRedirectionFlags(op.flags);
+    const bool overwriteDir = (op.flags & LINKFLAG_CREATETARGET) != 0;
+
+    for (;;) {
+      try {
+        if (table.get() != cachedRoot) {
+          destNodeCache.clear();
+          cachedRoot = table.get();
+        }
+
+        usvfs::RedirectionTree::NodeT* destNode = nullptr;
+        auto itNode                             = destNodeCache.find(op.destination);
+        if (itNode != destNodeCache.end()) {
+          destNode = itNode->second;
+          if (overwriteDir) {
+            table.addDirectory(op.destination,
+                               usvfs::RedirectionDataLocal(sr.root.sourcePrefixU8),
+                               dirFlags, true);
+            if (table.get() != cachedRoot) {
+              destNodeCache.clear();
+              cachedRoot = table.get();
+              destNode   = table->findNode(bfs::path(op.destination)).get().get();
+              if (destNode) {
+                destNodeCache.emplace(op.destination, destNode);
+              }
+            }
+          }
+        } else {
+          if (!assertPathExists(table, op.destination.c_str())) {
+            break;
+          }
+          auto added = table.addDirectory(
+              op.destination, usvfs::RedirectionDataLocal(sr.root.sourcePrefixU8),
+              dirFlags, overwriteDir);
+          if (table.get() != cachedRoot) {
+            destNodeCache.clear();
+            cachedRoot = table.get();
+          }
+          destNode = added.get().get();
+          if (!destNode) {
+            destNode = table->findNode(bfs::path(op.destination)).get().get();
+          }
+          if (!destNode) {
+            break;
+          }
+          destNodeCache.emplace(op.destination, destNode);
+        }
+
+        auto itPref = destPrefixCache.find(op.destination);
+        if (itPref == destPrefixCache.end()) {
+          std::string dp = wideToUtf8Fast(op.destination.c_str(),
+                                          static_cast<int>(op.destination.size()));
+          dp.push_back('\\');
+          itPref = destPrefixCache.emplace(op.destination, std::move(dp)).first;
+        }
+
+        insertScannedDirIntoTree(table, invTable, destNode, itPref->second, sr.root,
+                                 dirFlags, overwriteDir, tmpTarget, sr.fromPreScan,
+                                 skipDirs, skipSuffixes);
+        break;
+      } catch (const bip::bad_alloc&) {
+        table.grow();
+        destNodeCache.clear();
+        cachedRoot = table.get();
+      }
+    }
+  }
+
+  context->updateParameters();
+
+  const auto tEnd = std::chrono::steady_clock::now();
+  const auto scanMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(tScan - t0).count();
+  const auto prefMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(tPrefault - tScan).count();
+  const auto insertMs =
+      std::chrono::duration_cast<std::chrono::milliseconds>(tEnd - tScan).count();
+  const auto [shmTotal, shmFree] = table.shmStats();
+  if (auto log = spdlog::get("usvfs")) {
+    log->info(
+        "parallel bulk link: {} dirs ({} total ops, {} scanned nodes): scan={} ms, "
+        "insert={} ms (prefault={} merge+sort={} emit={}), shmUsed={}/{} MiB",
+        dirIndices.size(), ops.size(), totalNodes, scanMs, insertMs, prefMs, mergeMs,
+        emitMs, (shmTotal - shmFree) / (1024 * 1024), shmTotal / (1024 * 1024));
+  }
+
+  if (dirIndices.size() >= 64) {
+    deferFreeOffCriticalPath(keepMergedForAsyncFree, scanned, ops);
+  }
+}
+
+BOOL WINAPI usvfsVirtualLinkFile(LPCWSTR source, LPCWSTR destination,
+                                 unsigned int flags)
+{
+  if (!isParallelLinkDisabled() &&
+      (flags & (LINKFLAG_FAILIFEXISTS | LINKFLAG_FAILIFSKIPPED)) == 0) {
+    std::scoped_lock lk(g_pendingMutex);
+    if (!g_pendingLinks.empty()) {
+      g_pendingLinks.push_back(
+          {false, source ? source : L"", destination ? destination : L"", flags});
+      return TRUE;
+    }
+  }
+  flushPendingLinks();
+  return virtualLinkFileSync(source, destination, flags);
+}
+
+BOOL WINAPI usvfsVirtualLinkDirectoryStatic(LPCWSTR source, LPCWSTR destination,
+                                            unsigned int flags)
+{
+  if (!isParallelLinkDisabled() && (flags & LINKFLAG_RECURSIVE) != 0 &&
+      (flags & (LINKFLAG_FAILIFEXISTS | LINKFLAG_FAILIFSKIPPED)) == 0 && source &&
+      destination) {
+    std::scoped_lock lk(g_pendingMutex);
+    if (g_pendingLinks.empty() && context) {
+      if (!assertPathExists(context->redirectionTable(), destination)) {
+        SetLastError(ERROR_PATH_NOT_FOUND);
+        return FALSE;
+      }
+    }
+    g_pendingLinks.push_back({true, source, destination, flags});
+    return TRUE;
+  }
+  flushPendingLinks();
+  return virtualLinkDirectoryStaticSync(source, destination, flags);
+}
+
 BOOL WINAPI usvfsCreateProcessHooked(LPCWSTR lpApplicationName, LPWSTR lpCommandLine,
                                      LPSECURITY_ATTRIBUTES lpProcessAttributes,
                                      LPSECURITY_ATTRIBUTES lpThreadAttributes,
@@ -822,6 +1730,7 @@ BOOL WINAPI usvfsCreateProcessHooked(LPCWSTR lpApplicationName, LPWSTR lpCommand
                                      LPSTARTUPINFOW lpStartupInfo,
                                      LPPROCESS_INFORMATION lpProcessInformation)
 {
+  flushPendingLinks();
   BOOL susp   = dwCreationFlags & CREATE_SUSPENDED;
   DWORD flags = dwCreationFlags | CREATE_SUSPENDED;
 
@@ -860,6 +1769,7 @@ BOOL WINAPI usvfsCreateProcessHooked(LPCWSTR lpApplicationName, LPWSTR lpCommand
 
 BOOL WINAPI usvfsCreateVFSDump(LPSTR buffer, size_t* size)
 {
+  flushPendingLinks();
   assert(size != nullptr);
   std::ostringstream output;
   usvfs::shared::dumpTree(output, *context->redirectionTable().get());
@@ -884,21 +1794,25 @@ VOID WINAPI usvfsClearExecutableBlacklist()
 
 VOID WINAPI usvfsAddSkipFileSuffix(LPCWSTR fileSuffix)
 {
+  flushPendingLinks();
   context->addSkipFileSuffix(fileSuffix);
 }
 
 VOID WINAPI usvfsClearSkipFileSuffixes()
 {
+  flushPendingLinks();
   context->clearSkipFileSuffixes();
 }
 
 VOID WINAPI usvfsAddSkipDirectory(LPCWSTR directory)
 {
+  flushPendingLinks();
   context->addSkipDirectory(directory);
 }
 
 VOID WINAPI usvfsClearSkipDirectories()
 {
+  flushPendingLinks();
   context->clearSkipDirectories();
 }
 
@@ -914,6 +1828,7 @@ VOID WINAPI usvfsClearLibraryForceLoads()
 
 VOID WINAPI usvfsPrintDebugInfo()
 {
+  flushPendingLinks();
   spdlog::get("usvfs")->warn("===== debug {} =====",
                              context->redirectionTable().shmName());
   void* buffer      = nullptr;

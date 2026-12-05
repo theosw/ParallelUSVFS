@@ -19,6 +19,13 @@ CMakeUserPresets.json
 
 # test "side effects"
 /test/temp
+/test/bin/*.log
+
+# Release packaging & local Nexus metadata
+/dist
+.nexus.json
+NEXUS_DESCRIPTION.md
+NEXUS_DESCRIPTION.bbcode.txt
 
 # VS generated files:
 .vs

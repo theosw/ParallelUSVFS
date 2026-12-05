@@ -20,48 +20,38 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 */
 #include "hookcallcontext.h"
 #include "hookcontext.h"
+#include <cstdint>
 #include <logging.h>
 
 namespace usvfs
 {
 
-class HookStack
+namespace
 {
-public:
-  static HookStack& instance()
-  {
-    PreserveGetLastError boostChangesGetLastError;
-    if (s_Instance.get() == nullptr) {
-      s_Instance.reset(new HookStack());
-    }
-    return *s_Instance.get();
-  }
+struct FastHookStack
+{
+  std::uint32_t activeMask = 0;
 
-  bool setGroup(MutExHookGroup group)
+  bool setGroup(MutExHookGroup group) noexcept
   {
-    if (m_ActiveGroups.test(static_cast<size_t>(group)) ||
-        m_ActiveGroups.test(static_cast<size_t>(MutExHookGroup::ALL_GROUPS))) {
+    const std::uint32_t bit = 1u << static_cast<unsigned>(group);
+    constexpr std::uint32_t kAll =
+        1u << static_cast<unsigned>(MutExHookGroup::ALL_GROUPS);
+    if ((activeMask & (bit | kAll)) != 0) {
       return false;
-    } else {
-      m_ActiveGroups.set(static_cast<size_t>(group), true);
-      return true;
     }
+    activeMask |= bit;
+    return true;
   }
 
-  void unsetGroup(MutExHookGroup group)
+  void unsetGroup(MutExHookGroup group) noexcept
   {
-    m_ActiveGroups.set(static_cast<size_t>(group), false);
+    activeMask &= ~(1u << static_cast<unsigned>(group));
   }
-
-private:
-  HookStack() {}
-
-private:
-  static boost::thread_specific_ptr<HookStack> s_Instance;
-  std::bitset<static_cast<size_t>(MutExHookGroup::LAST)> m_ActiveGroups;
 };
 
-boost::thread_specific_ptr<HookStack> HookStack::s_Instance;
+thread_local FastHookStack t_hookStack;
+}  // namespace
 
 HookCallContext::HookCallContext() : m_Active(true), m_Group(MutExHookGroup::NO_GROUP)
 {
@@ -69,7 +59,7 @@ HookCallContext::HookCallContext() : m_Active(true), m_Group(MutExHookGroup::NO_
 }
 
 HookCallContext::HookCallContext(MutExHookGroup group)
-    : m_Active(HookStack::instance().setGroup(group)), m_Group(group)
+    : m_Active(t_hookStack.setGroup(group)), m_Group(group)
 {
   updateLastError();
 }
@@ -77,7 +67,7 @@ HookCallContext::HookCallContext(MutExHookGroup group)
 HookCallContext::~HookCallContext()
 {
   if (m_Active && (m_Group != MutExHookGroup::NO_GROUP)) {
-    HookStack::instance().unsetGroup(m_Group);
+    t_hookStack.unsetGroup(m_Group);
   }
   SetLastError(m_LastError);
 }
@@ -99,13 +89,13 @@ bool HookCallContext::active() const
 
 FunctionGroupLock::FunctionGroupLock(MutExHookGroup group) : m_Group(group)
 {
-  m_Active = HookStack::instance().setGroup(m_Group);
+  m_Active = t_hookStack.setGroup(m_Group);
 }
 
 FunctionGroupLock::~FunctionGroupLock()
 {
   if (m_Active) {
-    HookStack::instance().unsetGroup(m_Group);
+    t_hookStack.unsetGroup(m_Group);
   }
 }
 

@@ -2,6 +2,8 @@
 
 #include "directory_tree.h"
 #include "shared_memory.h"
+#include <atomic>
+#include <thread>
 
 namespace usvfs::shared
 {
@@ -147,7 +149,71 @@ public:
    */
   std::string shmName() const { return m_SHMName; }
 
-  void clear() { m_TreeMeta->tree->clear(); }
+  void clear()
+  {
+    endBulkNodes();
+    m_TreeMeta->tree->clear();
+    if (auto* mgr = m_SHM ? m_SHM->get_segment_manager() : nullptr) {
+      for (const auto& slab : m_TreeMeta->bulkSlabs) {
+        if (slab) {
+          mgr->deallocate(slab.get());
+        }
+      }
+    }
+    m_TreeMeta->bulkSlabs.clear();
+    bumpIniEpoch();
+    bumpPhysRootEpoch();
+    bumpStatDirtyEpoch();
+    bumpStructureEpoch();
+  }
+
+  std::uint64_t structureEpoch() const noexcept
+  {
+    return m_TreeMeta ? m_TreeMeta->structureEpoch.load(std::memory_order_acquire) : 0;
+  }
+
+  void bumpStructureEpoch() const noexcept
+  {
+    if (m_TreeMeta) {
+      m_TreeMeta->structureEpoch.fetch_add(1, std::memory_order_release);
+    }
+  }
+
+  std::uint64_t iniEpoch() const noexcept
+  {
+    return m_TreeMeta ? m_TreeMeta->iniEpoch.load(std::memory_order_acquire) : 0;
+  }
+
+  std::uint64_t physRootEpoch() const noexcept
+  {
+    return m_TreeMeta ? m_TreeMeta->physRootEpoch.load(std::memory_order_acquire) : 0;
+  }
+
+  std::uint64_t statDirtyEpoch() const noexcept
+  {
+    return m_TreeMeta ? m_TreeMeta->statDirtyEpoch.load(std::memory_order_acquire) : 0;
+  }
+
+  void bumpIniEpoch() const noexcept
+  {
+    if (m_TreeMeta) {
+      m_TreeMeta->iniEpoch.fetch_add(1, std::memory_order_release);
+    }
+  }
+
+  void bumpPhysRootEpoch() const noexcept
+  {
+    if (m_TreeMeta) {
+      m_TreeMeta->physRootEpoch.fetch_add(1, std::memory_order_release);
+    }
+  }
+
+  void bumpStatDirtyEpoch() const noexcept
+  {
+    if (m_TreeMeta) {
+      m_TreeMeta->statDirtyEpoch.fetch_add(1, std::memory_order_release);
+    }
+  }
 
   /**
    * @brief add a new file to the tree
@@ -167,7 +233,9 @@ public:
       DecomposablePath dp(name.string());
 
       try {
-        return addNode(m_TreeMeta->tree.get(), dp, data, overwrite, flags, allocator());
+        auto r = addNode(m_TreeMeta->tree.get(), dp, data, overwrite, flags, allocator());
+        bumpStructureEpoch();
+        return r;
       } catch (const bi::bad_alloc&) {
       }
 
@@ -193,8 +261,10 @@ public:
       DecomposablePath dp(name.string());
 
       try {
-        return addNode(m_TreeMeta->tree.get(), dp, data, overwrite,
-                       flags | FLAG_DIRECTORY, allocator());
+        auto r = addNode(m_TreeMeta->tree.get(), dp, data, overwrite,
+                         flags | FLAG_DIRECTORY, allocator());
+        bumpStructureEpoch();
+        return r;
       } catch (const bi::bad_alloc&) {
       }
 
@@ -208,30 +278,341 @@ public:
     bufferSize = m_SHM->get_size();
   }
 
+  // Pre-grow shared memory to at least minBytes in a single allocation to avoid repeated
+  // power-of-two deep copies when bulk-loading large modlists.
+  void ensureMinSize(size_t minBytes)
+  {
+    if (m_TreeMeta->outdated) {
+      reassign();
+    }
+    if (m_SHM->get_size() >= minBytes) {
+      return;
+    }
+    size_t newSize = m_SHM->get_size();
+    // Cap at 1 GiB so all signed 32-bit offsets in OffsetPtrT stay well within range.
+    constexpr size_t kMaxPrealloc = static_cast<size_t>(1024) * 1024 * 1024;
+    while (newSize < minBytes && newSize < kMaxPrealloc) {
+      newSize *= 2;
+    }
+    if (newSize <= m_SHM->get_size()) {
+      return;
+    }
+    std::vector<std::string> deadSHMNames;
+    m_TreeMeta->outdated       = true;
+    const std::string nextName = followupName(m_SHMName);
+    SharedMemoryT* shm         = createSHM(nextName, newSize);
+    while (!shm && newSize > m_SHM->get_size() * 2) {
+      newSize /= 2;
+      shm = createSHM(nextName, newSize);
+    }
+    if (!shm) {
+      m_TreeMeta->outdated = false;
+      return;
+    }
+    // Pre-fault SHM pages in parallel across worker threads so subsequent bulk insertion
+    // does not pay serial soft page faults on the caller thread.
+    const size_t freeNow = shm->get_free_memory();
+    const size_t touchBytes =
+        std::min(minBytes, freeNow > (4u << 20) ? (freeNow - (4u << 20)) : 0);
+    if (touchBytes >= (4u << 20)) {
+      if (void* raw = shm->allocate(touchBytes, std::nothrow)) {
+        auto* p                      = static_cast<volatile char*>(raw);
+        constexpr size_t kNumThreads = 8;
+        const size_t chunk = (touchBytes / kNumThreads) & ~static_cast<size_t>(4095);
+        std::vector<std::thread> ths;
+        ths.reserve(kNumThreads);
+        for (size_t t = 0; t < kNumThreads; ++t) {
+          const size_t start = t * chunk;
+          const size_t end   = (t + 1 == kNumThreads) ? touchBytes : (start + chunk);
+          ths.emplace_back([p, start, end]() {
+            for (size_t off = start; off < end; off += 4096) {
+              p[off] = 0;
+            }
+          });
+        }
+        for (auto& th : ths)
+          th.join();
+        shm->deallocate(raw);
+      }
+    }
+    const auto deadSHMName = activateSHM(shm, nextName);
+    if (deadSHMName) {
+      deadSHMNames.push_back(*deadSHMName);
+    }
+    for (const std::string& name : deadSHMNames) {
+      bi::shared_memory_object::remove(name.c_str());
+    }
+  }
+
+  // Direct-parent insertion helpers (avoid root-to-leaf path parsing during bulk directory
+  // linking). Caller must catch bi::bad_alloc, call grow(), and retry from a fresh parent ptr.
+  void grow() { reassign(); }
+
+  std::pair<size_t, size_t> shmStats() const
+  {
+    return {m_SHM->get_size(), m_SHM->get_free_memory()};
+  }
+
+  TreeT* addOrGetDirectDirectory(TreeT* parent, std::string_view name,
+                                 std::string_view target, TreeFlags flags,
+                                 bool overwrite)
+  {
+    const auto alloc = allocator();
+    const typename TreeT::CILess cmp{};
+    auto& nodes                        = parent->m_Nodes;
+    typename TreeT::file_iterator hint = nodes.end();
+    if (!nodes.empty()) {
+      auto last = std::prev(nodes.end());
+      if (!cmp(last->nameKey(), name)) {
+        auto it = nodes.lower_bound(name);
+        if (it != nodes.end() && !cmp(name, it->nameKey())) {
+          TreeT* existing = it->second.get().get();
+          if (overwrite) {
+            dataAssignView(existing->m_Data, target);
+            const TreeFlags bulkBit = existing->m_Flags & FLAG_BULK_OWNED;
+            existing->m_Flags =
+                static_cast<usvfs::shared::TreeFlags>(flags | FLAG_DIRECTORY | bulkBit);
+          }
+          return existing;
+        }
+        hint = it;
+      }
+    }
+    TreeT* node       = createSubNode(alloc, name, flags | FLAG_DIRECTORY, target);
+    auto newNode      = createSubPtr(node);
+    newNode->m_Self   = typename TreeT::WeakPtrT(newNode);
+    newNode->m_Parent = parent->m_Self;
+    nodes.emplace_hint(hint, std::move(newNode));
+    return node;
+  }
+
+  TreeT* addDirectFile(TreeT* parent, std::string_view name, std::string_view target,
+                       TreeFlags flags, bool overwrite)
+  {
+    const auto alloc = allocator();
+    const typename TreeT::CILess cmp{};
+    auto& nodes                        = parent->m_Nodes;
+    typename TreeT::file_iterator hint = nodes.end();
+    if (!nodes.empty()) {
+      auto last = std::prev(nodes.end());
+      if (!cmp(last->nameKey(), name)) {
+        auto it = nodes.lower_bound(name);
+        if (it != nodes.end() && !cmp(name, it->nameKey())) {
+          TreeT* existing = it->second.get().get();
+          if (overwrite) {
+            dataAssignView(existing->m_Data, target);
+            const TreeFlags bulkBit = existing->m_Flags & FLAG_BULK_OWNED;
+            existing->m_Flags = static_cast<usvfs::shared::TreeFlags>(flags | bulkBit);
+          }
+          return existing;
+        }
+        hint = it;
+      }
+    }
+    TreeT* node       = createSubNode(alloc, name, flags, target);
+    auto newNode      = createSubPtr(node);
+    newNode->m_Self   = typename TreeT::WeakPtrT(newNode);
+    newNode->m_Parent = parent->m_Self;
+    nodes.emplace_hint(hint, std::move(newNode));
+    return node;
+  }
+
+  // Pre-allocate 3 contiguous SHM slabs for bulk placement-new (nodes, strings, child arrays):
+  // reduces hundreds of thousands of rbtree_best_fit SHM allocations to 3, tracked in TreeMeta
+  // so clear() and SHM teardown deallocate them cleanly.
+  void beginBulkNodes(size_t count, size_t strBytes = 0, size_t entryCount = 0)
+  {
+    m_BulkCur      = nullptr;
+    m_BulkRem      = 0;
+    m_BulkStrCur   = nullptr;
+    m_BulkStrRem   = 0;
+    m_BulkEntryCur = nullptr;
+    m_BulkEntryRem = 0;
+    if (count > 0) {
+      if (void* raw = m_SHM->allocate(count * sizeof(TreeT), std::nothrow)) {
+        if (registerBulkSlab(raw)) {
+          m_BulkCur = static_cast<TreeT*>(raw);
+          m_BulkRem = count;
+        }
+      }
+    }
+    if (strBytes > 0) {
+      if (void* raw = m_SHM->allocate(strBytes, std::nothrow)) {
+        if (registerBulkSlab(raw)) {
+          m_BulkStrCur = static_cast<char*>(raw);
+          m_BulkStrRem = strBytes;
+        }
+      }
+    }
+    if (entryCount > 0) {
+      using EntryT = typename TreeT::NodeEntry;
+      if (void* raw = m_SHM->allocate(entryCount * sizeof(EntryT), std::nothrow)) {
+        if (registerBulkSlab(raw)) {
+          m_BulkEntryCur = static_cast<EntryT*>(raw);
+          m_BulkEntryRem = entryCount;
+        }
+      }
+    }
+  }
+
+  void endBulkNodes() noexcept
+  {
+    m_BulkCur      = nullptr;
+    m_BulkRem      = 0;
+    m_BulkStrCur   = nullptr;
+    m_BulkStrRem   = 0;
+    m_BulkEntryCur = nullptr;
+    m_BulkEntryRem = 0;
+  }
+
+  void reserveBulkChildren(TreeT* parent, size_t n)
+  {
+    if (n == 0)
+      return;
+    if (m_BulkEntryCur && m_BulkEntryRem >= n) {
+      auto* ptr = m_BulkEntryCur;
+      m_BulkEntryCur += n;
+      m_BulkEntryRem -= n;
+      parent->reserveNodesBulk(ptr, n);
+    } else {
+      parent->reserveNodes(n);
+    }
+  }
+
+  // O(1) sorted-append variants for pre-merged, pre-sorted trees inserted into an empty parent.
+  TreeT* appendDirectDirectory(TreeT* parent, std::string_view name,
+                               std::string_view target, TreeFlags flags)
+  {
+    const auto alloc  = allocator();
+    TreeT* node       = createBulkSubNode(alloc, name, flags | FLAG_DIRECTORY, target);
+    auto newNode      = createSubPtr(node);
+    newNode->m_Self   = typename TreeT::WeakPtrT(newNode);
+    newNode->m_Parent = parent->m_Self;
+    parent->m_Nodes.appendSorted(std::move(newNode));
+    return node;
+  }
+
+  TreeT* appendDirectFile(TreeT* parent, std::string_view name, std::string_view target,
+                          TreeFlags flags)
+  {
+    const auto alloc  = allocator();
+    TreeT* node       = createBulkSubNode(alloc, name, flags, target);
+    auto newNode      = createSubPtr(node);
+    newNode->m_Self   = typename TreeT::WeakPtrT(newNode);
+    newNode->m_Parent = parent->m_Self;
+    parent->m_Nodes.appendSorted(std::move(newNode));
+    return node;
+  }
+
 private:
   struct TreeMeta
   {
+    using SlabVecT =
+        bc::vector<VoidPointerT, bi::allocator<VoidPointerT, SegmentManagerT>>;
+
     TreeMeta(const typename TreeT::DataT& data, SegmentManagerT* segmentManager)
         : tree(segmentManager->construct<TreeT>(bi::anonymous_instance)(
               "", true, typename TreeT::NodePtrT(), data,
               VoidAllocatorT(segmentManager))),
           referenceCount(0),  // reference count only set on top level node
-          outdated(false)
-    {}
+          outdated(false),
+          bulkSlabs(bi::allocator<VoidPointerT, SegmentManagerT>(segmentManager))
+    {
+      if (tree.get()) {
+        tree->addRef();  // Keep root alive across temporary WeakPtrT::lock() calls
+      }
+    }
+
+    ~TreeMeta()
+    {
+      SegmentManagerT* mgr = nullptr;
+      if (tree.get()) {
+        mgr = tree->segmentManager();
+        tree->releaseRef();
+        tree = nullptr;
+      }
+      if (mgr) {
+        for (const auto& slab : bulkSlabs) {
+          if (slab) {
+            mgr->deallocate(slab.get());
+          }
+        }
+      }
+      bulkSlabs.clear();
+    }
 
     OffsetPtrT<TreeT> tree;
     long referenceCount;
     bool outdated;
     bi::interprocess_mutex mutex;
+    std::atomic<std::uint64_t> iniEpoch{1};
+    std::atomic<std::uint64_t> physRootEpoch{1};
+    std::atomic<std::uint64_t> statDirtyEpoch{1};
+    std::atomic<std::uint64_t> structureEpoch{1};
+    SlabVecT bulkSlabs;
   };
 
   std::string m_SHMName;
   std::shared_ptr<SharedMemoryT> m_SHM;
   TreeMeta* m_TreeMeta;
+  TreeT* m_BulkCur                           = nullptr;
+  size_t m_BulkRem                           = 0;
+  char* m_BulkStrCur                         = nullptr;
+  size_t m_BulkStrRem                        = 0;
+  typename TreeT::NodeEntry* m_BulkEntryCur  = nullptr;
+  size_t m_BulkEntryRem                      = 0;
+
+  bool registerBulkSlab(void* raw) noexcept
+  {
+    try {
+      m_TreeMeta->bulkSlabs.push_back(VoidPointerT(raw));
+      return true;
+    } catch (...) {
+      m_SHM->deallocate(raw);
+      return false;
+    }
+  }
 
   typename TreeT::DataT createEmpty()
   {
     return createDataEmpty<typename TreeT::DataT>(allocator());
+  }
+
+  char* allocBulkStr(size_t len) noexcept
+  {
+    if (len == 0)
+      return nullptr;
+    const size_t need = len + 1;
+    if (m_BulkStrCur && m_BulkStrRem >= need) {
+      char* p = m_BulkStrCur;
+      m_BulkStrCur += need;
+      m_BulkStrRem -= need;
+      return p;
+    }
+    return nullptr;
+  }
+
+  TreeT* createBulkSubNode(const VoidAllocatorT& alloc, std::string_view name,
+                           unsigned long flags, std::string_view target)
+  {
+    if (m_BulkCur && m_BulkRem > 0) {
+      TreeT* slot = m_BulkCur++;
+      --m_BulkRem;
+      auto* mgr     = alloc.get_segment_manager();
+      char* nameBuf = allocBulkStr(name.size());
+      char* tgtBuf  = allocBulkStr(target.size());
+      if (nameBuf && (target.empty() || tgtBuf)) {
+        return ::new (slot) TreeT(
+            nameBuf, name, static_cast<TreeFlags>(flags | FLAG_BULK_OWNED),
+            typename TreeT::NodePtrT(), typename TreeT::DataT(tgtBuf, target, mgr),
+            alloc);
+      }
+      return ::new (slot) TreeT(
+          name, static_cast<TreeFlags>(flags | FLAG_BULK_OWNED),
+          typename TreeT::NodePtrT(),
+          createData<typename TreeT::DataT, std::string_view>(target, alloc), alloc);
+    }
+    return createSubNode(alloc, name, flags, target);
   }
 
   template <typename T>
@@ -247,9 +628,7 @@ private:
 
   typename TreeT::NodePtrT createSubPtr(TreeT* subNode)
   {
-    SharedMemoryT::segment_manager* manager = m_SHM->get_segment_manager();
-    return typename TreeT::NodePtrT(subNode, allocator(),
-                                    typename TreeT::DeleterT(manager));
+    return typename TreeT::NodePtrT(subNode);
   }
 
   template <typename T>
@@ -269,8 +648,9 @@ private:
         base->set(StringT(path.current(), allocator), newNode);
         return newNode;
       } else if (overwrite) {
-        newNode->m_Data  = createData<typename TreeT::DataT, T>(data, allocator);
-        newNode->m_Flags = static_cast<usvfs::shared::TreeFlags>(flags);
+        newNode->m_Data         = createData<typename TreeT::DataT, T>(data, allocator);
+        const TreeFlags bulkBit = newNode->m_Flags & FLAG_BULK_OWNED;
+        newNode->m_Flags        = static_cast<usvfs::shared::TreeFlags>(flags | bulkBit);
         return newNode;
       } else {
         // the node is already in the tree, overwrite is false, nothing to do
@@ -308,7 +688,9 @@ private:
   void copyTree(TreeT* destination, const TreeT* reference)
   {
     VoidAllocatorT allocator = VoidAllocatorT(m_SHM->get_segment_manager());
-    destination->m_Flags     = reference->m_Flags;
+    const TreeFlags dstBulk  = destination->m_Flags & FLAG_BULK_OWNED;
+    destination->m_Flags =
+        static_cast<TreeFlags>((reference->m_Flags & ~FLAG_BULK_OWNED) | dstBulk);
     dataAssign(destination->m_Data, reference->m_Data);
     destination->m_Name.assign(reference->m_Name.c_str());
 
@@ -413,6 +795,18 @@ private:
       }
       if (m_TreeMeta != nullptr) {
         copyTree(res.first->tree.get(), m_TreeMeta->tree.get());
+        res.first->iniEpoch.store(
+            m_TreeMeta->iniEpoch.load(std::memory_order_acquire) + 1,
+            std::memory_order_release);
+        res.first->physRootEpoch.store(
+            m_TreeMeta->physRootEpoch.load(std::memory_order_acquire) + 1,
+            std::memory_order_release);
+        res.first->statDirtyEpoch.store(
+            m_TreeMeta->statDirtyEpoch.load(std::memory_order_acquire) + 1,
+            std::memory_order_release);
+        res.first->structureEpoch.store(
+            m_TreeMeta->structureEpoch.load(std::memory_order_acquire) + 1,
+            std::memory_order_release);
       }
     }
 

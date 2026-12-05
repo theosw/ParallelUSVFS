@@ -25,6 +25,9 @@ along with usvfs. If not, see <http://www.gnu.org/licenses/>.
 #include "shared_memory.h"
 #include "stringutils.h"
 #include "wildcard.h"
+#include <algorithm>
+#include <atomic>
+#include <boost/container/vector.hpp>
 
 // simplify unit tests by allowing access to private members
 #ifndef PRIVATE
@@ -54,6 +57,9 @@ T createDataEmpty(const VoidAllocatorT& allocator);
 
 template <typename T>
 void dataAssign(T& destination, const T& source);
+
+template <typename T>
+void dataAssignView(T& destination, std::string_view source);
 
 // crappy little workaround for fs::path iterating over path separators
 fs::path::iterator nextIter(const fs::path::iterator& iter,
@@ -139,6 +145,7 @@ typedef uint8_t TreeFlags;
 static const TreeFlags FLAG_DIRECTORY     = 0x01;
 static const TreeFlags FLAG_DUMMY         = 0x02;
 static const TreeFlags FLAG_FIRSTUSERFLAG = 0x10;
+static const TreeFlags FLAG_BULK_OWNED    = 0x80;
 
 struct MissingThrowT
 {};
@@ -156,6 +163,8 @@ struct mutable_pair
   mutable_pair(Alloc alloc) : first(T1(alloc)), second(T2(alloc)) {}
 
   mutable_pair(const T1& f, const T2& s) : first(f), second(s) {}
+
+  mutable_pair(T1&& f, T2&& s) : first(std::move(f)), second(std::move(s)) {}
 
   mutable_pair(const std::pair<T1, T2>& p) : first(p.first), second(p.second) {}
 
@@ -189,19 +198,42 @@ public:
     {
       const size_t lhsLength = getLength(lhs);
       const size_t rhsLength = getLength(rhs);
+      const auto* a          = reinterpret_cast<const unsigned char*>(getCharPtr(lhs));
+      const auto* b          = reinterpret_cast<const unsigned char*>(getCharPtr(rhs));
+      const size_t n         = std::min(lhsLength, rhsLength);
 
-      const auto r =
-          _strnicmp(getCharPtr(lhs), getCharPtr(rhs), std::min(lhsLength, rhsLength));
-
-      if (r == 0) {
-        return lhsLength < rhsLength;
+      for (size_t i = 0; i < n; ++i) {
+        unsigned char ca = a[i];
+        unsigned char cb = b[i];
+        if (ca == cb) {
+          continue;
+        }
+        if ((ca | cb) >= 0x80) {
+          const auto r = _strnicmp(reinterpret_cast<const char*>(a + i),
+                                   reinterpret_cast<const char*>(b + i), n - i);
+          if (r == 0) {
+            return lhsLength < rhsLength;
+          }
+          return (r < 0);
+        }
+        if (ca >= 'A' && ca <= 'Z') {
+          ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+          cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+        }
+        if (ca != cb) {
+          return ca < cb;
+        }
       }
 
-      return (r < 0);
+      return lhsLength < rhsLength;
     }
 
   private:
     const char* getCharPtr(const StringT& s) const { return s.c_str(); }
+
+    const char* getCharPtr(const ShmStr& s) const { return s.c_str(); }
 
     const char* getCharPtr(const std::string& s) const { return s.c_str(); }
 
@@ -210,6 +242,8 @@ public:
     const char* getCharPtr(std::string_view s) const { return s.data(); }
 
     size_t getLength(const StringT& s) const { return s.size(); }
+
+    size_t getLength(const ShmStr& s) const { return s.size(); }
 
     size_t getLength(const std::string& s) const { return s.size(); }
 
@@ -222,13 +256,329 @@ public:
   typedef bi::deleter<NodeT, SegmentManagerT> DeleterT;
   typedef NodeDataT DataT;
 
-  typedef bi::shared_ptr<NodeT, VoidAllocatorT, DeleterT> NodePtrT;
-  typedef bi::weak_ptr<NodeT, VoidAllocatorT, DeleterT> WeakPtrT;
+  // Zero-control-block intrusive shared pointer in SHM (eliminates 570k+ SHM control-block mallocs).
+  class NodePtrT
+  {
+  public:
+    NodePtrT() noexcept : m_Ptr(nullptr) {}
+    NodePtrT(std::nullptr_t) noexcept : m_Ptr(nullptr) {}
+    explicit NodePtrT(NodeT* p) noexcept : m_Ptr(p)
+    {
+      if (p) {
+        p->addRef();
+      }
+    }
+    static NodePtrT adoptRef(NodeT* p) noexcept
+    {
+      NodePtrT r;
+      r.m_Ptr = p;
+      return r;
+    }
+    NodePtrT(const NodePtrT& o) noexcept : m_Ptr(o.m_Ptr)
+    {
+      if (NodeT* p = m_Ptr.get()) {
+        p->addRef();
+      }
+    }
+    NodePtrT(NodePtrT&& o) noexcept : m_Ptr(o.m_Ptr) { o.m_Ptr = nullptr; }
+    ~NodePtrT()
+    {
+      if (NodeT* p = m_Ptr.get()) {
+        p->releaseRef();
+      }
+    }
+    NodePtrT& operator=(const NodePtrT& o) noexcept
+    {
+      if (this != &o) {
+        NodeT* np = o.m_Ptr.get();
+        if (np)
+          np->addRef();
+        NodeT* op = m_Ptr.get();
+        m_Ptr     = o.m_Ptr;
+        if (op)
+          op->releaseRef();
+      }
+      return *this;
+    }
+    NodePtrT& operator=(NodePtrT&& o) noexcept
+    {
+      if (this != &o) {
+        NodeT* op = m_Ptr.get();
+        m_Ptr     = o.m_Ptr;
+        o.m_Ptr   = nullptr;
+        if (op)
+          op->releaseRef();
+      }
+      return *this;
+    }
+    NodePtrT& operator=(std::nullptr_t) noexcept
+    {
+      reset();
+      return *this;
+    }
+    void reset() noexcept
+    {
+      NodeT* op = m_Ptr.get();
+      m_Ptr     = nullptr;
+      if (op)
+        op->releaseRef();
+    }
+    OffsetPtrT<NodeT> get() const noexcept { return m_Ptr; }
+    NodeT* operator->() const noexcept { return m_Ptr.get(); }
+    NodeT& operator*() const noexcept { return *m_Ptr.get(); }
+    explicit operator bool() const noexcept { return m_Ptr.get() != nullptr; }
+    bool operator==(const NodePtrT& o) const noexcept { return m_Ptr == o.m_Ptr; }
+    bool operator==(std::nullptr_t) const noexcept { return m_Ptr.get() == nullptr; }
+    friend bool operator==(std::nullptr_t, const NodePtrT& p) noexcept
+    {
+      return p.m_Ptr.get() == nullptr;
+    }
 
-  typedef bi::allocator<std::pair<const StringT, NodePtrT>, SegmentManagerT>
-      NodeEntryAllocatorT;
+  private:
+    OffsetPtrT<NodeT> m_Ptr;
+  };
+  static_assert(sizeof(NodePtrT) == 8, "NodePtrT must be 8 bytes on x86 and x64");
 
-  typedef mimap<StringT, NodePtrT, CILess, NodeEntryAllocatorT> NodeMapT;
+  class WeakPtrT
+  {
+  public:
+    WeakPtrT() noexcept : m_Ptr(nullptr) {}
+    WeakPtrT(const NodePtrT& p) noexcept : m_Ptr(p.get()) {}
+    WeakPtrT(const WeakPtrT&) noexcept            = default;
+    WeakPtrT& operator=(const WeakPtrT&) noexcept = default;
+    NodePtrT lock() const noexcept
+    {
+      NodeT* p = m_Ptr.get();
+      if (!p) {
+        return NodePtrT();
+      }
+      std::uint32_t cur = p->m_RefCount.load(std::memory_order_acquire);
+      while (cur != 0) {
+        if (p->m_RefCount.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+                                                std::memory_order_acquire)) {
+          return NodePtrT::adoptRef(p);
+        }
+      }
+      return NodePtrT();
+    }
+    NodeT* raw() const noexcept { return m_Ptr.get(); }
+
+  private:
+    OffsetPtrT<NodeT> m_Ptr;
+  };
+  static_assert(sizeof(WeakPtrT) == 8, "WeakPtrT must be 8 bytes on x86 and x64");
+
+  struct NodeEntry
+  {
+    mutable NodePtrT second;
+    NodeEntry() noexcept = default;
+    explicit NodeEntry(const NodePtrT& p) noexcept : second(p) {}
+    explicit NodeEntry(NodePtrT&& p) noexcept : second(std::move(p)) {}
+    const ShmStr& nameKey() const noexcept { return second->m_Name; }
+  };
+  static_assert(sizeof(NodeEntry) == 8, "NodeEntry must be 8 bytes on x86 and x64");
+
+  typedef bi::allocator<NodeEntry, SegmentManagerT> NodeEntryAllocatorT;
+
+  // Sorted contiguous vector in SHM: supports zero-malloc BulkEntrySlab backing during
+  // initial bulk emission and transparently promotes to bc::vector on any later mutation.
+  class SortedNodeVec
+  {
+  public:
+    using VecT           = bc::vector<NodeEntry, NodeEntryAllocatorT>;
+    using iterator       = NodeEntry*;
+    using const_iterator = const NodeEntry*;
+
+    explicit SortedNodeVec(const VoidAllocatorT& alloc)
+        : m_Vec(NodeEntryAllocatorT(alloc.get_segment_manager())), m_BulkData(nullptr),
+          m_BulkSize(0), m_BulkCap(0)
+    {}
+
+    ~SortedNodeVec() { clear(); }
+
+    iterator begin() noexcept
+    {
+      return m_BulkData ? m_BulkData.get() : (m_Vec.empty() ? nullptr : &m_Vec[0]);
+    }
+    iterator end() noexcept
+    {
+      return m_BulkData ? (m_BulkData.get() + m_BulkSize)
+                        : (m_Vec.empty() ? nullptr : (&m_Vec[0] + m_Vec.size()));
+    }
+    const_iterator begin() const noexcept
+    {
+      return m_BulkData ? m_BulkData.get() : (m_Vec.empty() ? nullptr : &m_Vec[0]);
+    }
+    const_iterator end() const noexcept
+    {
+      return m_BulkData ? (m_BulkData.get() + m_BulkSize)
+                        : (m_Vec.empty() ? nullptr : (&m_Vec[0] + m_Vec.size()));
+    }
+    size_t size() const noexcept { return m_BulkData ? m_BulkSize : m_Vec.size(); }
+    bool empty() const noexcept { return size() == 0; }
+    void reserve(size_t n)
+    {
+      if (m_BulkData) {
+        if (n <= m_BulkCap)
+          return;
+        promoteToVec(n);
+      } else {
+        m_Vec.reserve(n);
+      }
+    }
+    void reserveBulk(NodeEntry* slabPtr, size_t cap) noexcept
+    {
+      if (!m_BulkData && m_Vec.empty() && slabPtr && cap > 0 && cap <= 0xFFFFFFFFu) {
+        m_BulkData = slabPtr;
+        m_BulkSize = 0;
+        m_BulkCap  = static_cast<std::uint32_t>(cap);
+      }
+    }
+    void clear()
+    {
+      if (m_BulkData) {
+        NodeEntry* p = m_BulkData.get();
+        for (std::uint32_t i = 0; i < m_BulkSize; ++i) {
+          if (p[i].second) {
+            p[i].second->m_Parent = WeakPtrT();
+          }
+          p[i].~NodeEntry();
+        }
+        m_BulkData = nullptr;
+        m_BulkSize = 0;
+        m_BulkCap  = 0;
+      }
+      for (auto& e : m_Vec) {
+        if (e.second) {
+          e.second->m_Parent = WeakPtrT();
+        }
+      }
+      m_Vec.clear();
+    }
+    iterator erase(iterator it)
+    {
+      const std::ptrdiff_t idx = it - begin();
+      if (it != end() && it->second) {
+        it->second->m_Parent = WeakPtrT();
+      }
+      if (m_BulkData) {
+        promoteToVec(m_BulkSize);
+      }
+      auto res = m_Vec.erase(m_Vec.begin() + idx);
+      return m_Vec.empty() ? nullptr : (&m_Vec[0] + (res - m_Vec.begin()));
+    }
+
+    template <typename KeyT>
+    iterator lower_bound(const KeyT& key)
+    {
+      CILess cmp{};
+      return std::lower_bound(begin(), end(), key,
+                              [&](const NodeEntry& e, const KeyT& k) {
+                                return cmp(e.nameKey(), k);
+                              });
+    }
+
+    template <typename KeyT>
+    const_iterator lower_bound(const KeyT& key) const
+    {
+      CILess cmp{};
+      return std::lower_bound(begin(), end(), key,
+                              [&](const NodeEntry& e, const KeyT& k) {
+                                return cmp(e.nameKey(), k);
+                              });
+    }
+
+    template <typename KeyT>
+    iterator find(const KeyT& key)
+    {
+      auto it = lower_bound(key);
+      if (it != end() && !CILess{}(key, it->nameKey())) {
+        return it;
+      }
+      return end();
+    }
+
+    template <typename KeyT>
+    const_iterator find(const KeyT& key) const
+    {
+      auto it = lower_bound(key);
+      if (it != end() && !CILess{}(key, it->nameKey())) {
+        return it;
+      }
+      return end();
+    }
+
+    template <typename KeyT>
+    std::pair<iterator, bool> emplace(const KeyT& key, const NodePtrT& val)
+    {
+      auto it = lower_bound(key);
+      if (it != end() && !CILess{}(key, it->nameKey())) {
+        return {it, false};
+      }
+      const std::ptrdiff_t idx = it - begin();
+      if (m_BulkData) {
+        promoteToVec(m_BulkSize + 1);
+      }
+      auto res = m_Vec.emplace(m_Vec.begin() + idx, val);
+      return {&m_Vec[0] + (res - m_Vec.begin()), true};
+    }
+
+    iterator emplace_hint(iterator hint, NodePtrT&& val)
+    {
+      if (hint == end() &&
+          (empty() || CILess{}((end() - 1)->nameKey(), val->m_Name))) {
+        appendSorted(std::move(val));
+        return end() - 1;
+      }
+      auto it = lower_bound(val->m_Name);
+      if (it != end() && !CILess{}(val->m_Name, it->nameKey())) {
+        return it;
+      }
+      const std::ptrdiff_t idx = it - begin();
+      if (m_BulkData) {
+        promoteToVec(m_BulkSize + 1);
+      }
+      auto res = m_Vec.emplace(m_Vec.begin() + idx, std::move(val));
+      return &m_Vec[0] + (res - m_Vec.begin());
+    }
+
+    void appendSorted(NodePtrT&& val)
+    {
+      if (m_BulkData) {
+        if (m_BulkSize < m_BulkCap) {
+          ::new (&m_BulkData.get()[m_BulkSize++]) NodeEntry(std::move(val));
+          return;
+        }
+        promoteToVec(m_BulkSize + 1);
+      }
+      m_Vec.emplace_back(std::move(val));
+    }
+
+  private:
+    void promoteToVec(size_t reserveCap)
+    {
+      NodeEntry* p = m_BulkData.get();
+      m_Vec.reserve(std::max<size_t>(reserveCap, m_BulkSize));
+      for (std::uint32_t i = 0; i < m_BulkSize; ++i) {
+        m_Vec.emplace_back(std::move(p[i]));
+        p[i].~NodeEntry();
+      }
+      m_BulkData = nullptr;
+      m_BulkSize = 0;
+      m_BulkCap  = 0;
+    }
+
+    VecT m_Vec;
+    OffsetPtrT<NodeEntry> m_BulkData;
+    std::uint32_t m_BulkSize;
+    std::uint32_t m_BulkCap;
+  };
+  static_assert(sizeof(SortedNodeVec) == 40,
+                "SortedNodeVec must be 40 bytes on both x86 and x64");
+  static_assert(alignof(SortedNodeVec) == 8,
+                "SortedNodeVec must be 8-byte aligned on both x86 and x64");
+
+  typedef SortedNodeVec NodeMapT;
   typedef typename NodeMapT::iterator file_iterator;
   typedef typename NodeMapT::const_iterator const_file_iterator;
 
@@ -244,11 +594,47 @@ public:
    **/
   DirectoryTree(std::string_view name, TreeFlags flags, const NodePtrT& parent,
                 const NodeDataT& data, const VoidAllocatorT& allocator)
-      : m_Parent(parent), m_Name(name.begin(), name.end(), allocator), m_Data(data),
-        m_Nodes(allocator), m_Flags(flags)
+      : m_Flags(flags), m_RefCount(0), m_Parent(parent),
+        m_Name(name.data(), name.size(), allocator), m_Data(data), m_Nodes(allocator)
+  {}
+
+  DirectoryTree(std::string_view name, TreeFlags flags, const NodePtrT& parent,
+                NodeDataT&& data, const VoidAllocatorT& allocator)
+      : m_Flags(flags), m_RefCount(0), m_Parent(parent),
+        m_Name(name.data(), name.size(), allocator), m_Data(std::move(data)),
+        m_Nodes(allocator)
+  {}
+
+  DirectoryTree(char* bulkNameBuf, std::string_view name, TreeFlags flags,
+                const NodePtrT& parent, NodeDataT&& data, const VoidAllocatorT& allocator)
+      : m_Flags(flags), m_RefCount(0), m_Parent(parent),
+        m_Name(bulkNameBuf, name, allocator.get_segment_manager()),
+        m_Data(std::move(data)), m_Nodes(allocator)
   {}
 
   ~DirectoryTree() { m_Nodes.clear(); }
+
+  void addRef() noexcept { m_RefCount.fetch_add(1, std::memory_order_relaxed); }
+
+  void releaseRef() noexcept
+  {
+    if (m_RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      if ((m_Flags & FLAG_BULK_OWNED) != 0) {
+        this->~DirectoryTree();
+      } else {
+        auto* mgr = m_Name.get_segment_manager();
+        mgr->destroy_ptr(this);
+      }
+    }
+  }
+
+  SegmentManagerT* segmentManager() const noexcept { return m_Name.get_segment_manager(); }
+
+  void reserveNodes(size_t n) { m_Nodes.reserve(n); }
+  void reserveNodesBulk(NodeEntry* slabPtr, size_t n) noexcept
+  {
+    m_Nodes.reserveBulk(slabPtr, n);
+  }
 
   /**
    * @return parent node
@@ -275,6 +661,7 @@ public:
    * @return data connected to this node
    **/
   const NodeDataT& data() const { return m_Data; }
+  NodeDataT& mutableData() { return m_Data; }
 
   /**
    * @return name of this node
@@ -328,6 +715,71 @@ public:
   {
     fs::path::iterator iter = path.begin();
     return findNode(path, iter);
+  }
+
+  /**
+   * @brief zero-allocation path lookup using string_view components (skips boost::filesystem::path)
+   * @param path canonical UTF-8 path like "E:\\foo\\bar.esp"
+   * @param parentIsDirOut optional output set to true if the immediate parent exists as a directory
+   */
+  NodePtrT findNodeView(std::string_view path, bool* parentIsDirOut = nullptr) const
+  {
+    if (parentIsDirOut) {
+      *parentIsDirOut = false;
+    }
+    const NodeT* cur      = this;
+    NodePtrT curPtr;
+    std::size_t pos       = 0;
+    const std::size_t len = path.size();
+
+    auto nextComp = [&](std::size_t& p, std::string_view& comp) -> bool {
+      while (p < len) {
+        while (p < len && (path[p] == '\\' || path[p] == '/')) {
+          ++p;
+        }
+        if (p >= len) {
+          return false;
+        }
+        const std::size_t start = p;
+        while (p < len && path[p] != '\\' && path[p] != '/') {
+          ++p;
+        }
+        comp = path.substr(start, p - start);
+        if (!comp.empty() && comp != ".") {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    std::string_view comp;
+    if (!nextComp(pos, comp)) {
+      return NodePtrT();
+    }
+
+    for (;;) {
+      std::string_view peekComp;
+      std::size_t peekPos = pos;
+      const bool hasMore  = nextComp(peekPos, peekComp);
+
+      auto it = cur->m_Nodes.find(comp);
+      if (it == cur->m_Nodes.end()) {
+        if (!hasMore && parentIsDirOut && cur != this && cur->isDirectory()) {
+          *parentIsDirOut = true;
+        }
+        return NodePtrT();
+      }
+      if (!hasMore) {
+        if (parentIsDirOut && cur != this && cur->isDirectory()) {
+          *parentIsDirOut = true;
+        }
+        return it->second;
+      }
+      curPtr = it->second;
+      cur    = curPtr.get().get();
+      pos    = peekPos;
+      comp   = peekComp;
+    }
   }
 
   /**
@@ -507,9 +959,10 @@ public:
     }
   }
 
-  PRIVATE : void set(StringT key, const NodePtrT& value)
+  PRIVATE : template <typename KeyT>
+  void set(const KeyT& key, const NodePtrT& value)
   {
-    auto res = m_Nodes.emplace(std::move(key), value);
+    auto res = m_Nodes.emplace(key, value);
     if (!res.second) {
       res.first->second = value;
     }
@@ -607,11 +1060,12 @@ public:
   }
 
   PRIVATE : TreeFlags m_Flags;
+  std::atomic<std::uint32_t> m_RefCount;
 
   WeakPtrT m_Parent;
   WeakPtrT m_Self;
 
-  StringT m_Name;
+  ShmStr m_Name;
   NodeDataT m_Data;
 
   NodeMapT m_Nodes;
