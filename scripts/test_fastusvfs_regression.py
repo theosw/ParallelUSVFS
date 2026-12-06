@@ -530,14 +530,15 @@ def test_pe_exports_and_crt(repo_root: Path):
         assert not bad, f"{dll_path} imports debug CRT: {bad}"
         exports = {s.name.decode() for s in pe.DIRECTORY_ENTRY_EXPORT.symbols if s.name}
         assert len(exports) >= 114, f"{dll_path} export count too low: {len(exports)}"
-        # Compare against stock 0.5.6.1 backup if present (read-only)
-        bak = Path(rf"E:\Nolvus\Instances\Nolvus Awakening\MO2\usvfs_{arch}.dll.pre-fasterusvfs-20261130.bak")
-        if bak.exists():
-            pe_bak = pefile.PE(str(bak))
-            bak_exports = {s.name.decode() for s in pe_bak.DIRECTORY_ENTRY_EXPORT.symbols if s.name}
-            missing = bak_exports - exports
+        # Optionally compare against stock USVFS binaries if USVFS_STOCK_DIR is set.
+        stock_dir = os.environ.get("USVFS_STOCK_DIR")
+        stock_dll = Path(stock_dir) / f"usvfs_{arch}.dll" if stock_dir else None
+        if stock_dll and stock_dll.exists():
+            pe_stock = pefile.PE(str(stock_dll))
+            stock_exports = {s.name.decode() for s in pe_stock.DIRECTORY_ENTRY_EXPORT.symbols if s.name}
+            missing = stock_exports - exports
             assert not missing, f"{dll_path} missing stock exports: {missing}"
-            print(f"  PASS: usvfs_{arch}.dll ({len(exports)} exports, 0 missing vs stock 0.5.6.1, 0 debug CRT)")
+            print(f"  PASS: usvfs_{arch}.dll ({len(exports)} exports, 0 missing vs stock, 0 debug CRT)")
         else:
             print(f"  PASS: usvfs_{arch}.dll ({len(exports)} exports, 0 debug CRT)")
 

@@ -21,11 +21,21 @@ CMakeUserPresets.json
 /test/temp
 /test/bin/*.log
 
-# Release packaging & local Nexus metadata
+# Release packaging, local verification & Nexus metadata
 /dist
+/verification
 .nexus.json
 NEXUS_DESCRIPTION.md
 NEXUS_DESCRIPTION.bbcode.txt
+
+# Local secrets, backups, crash dumps, debug symbols & Python cache
+.env
+.env.*
+*.bak
+*.dmp
+*.pdb
+__pycache__/
+*.py[cod]
 
 # VS generated files:
 .vs
