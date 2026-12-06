@@ -1,68 +1,63 @@
 # Upstream PR plan
 
-This document outlines how to upstream FastUSVFS into `ModOrganizer2/usvfs` and how to replace the temporary MO2 2.5.2 binary patches with clean native C++ changes in `ModOrganizer2/modorganizer`.
+The point of keeping `upstream/fast-usvfs` clean is to get the portable fixes merged into `ModOrganizer2/usvfs`, and to replace the temporary MO2 2.5.2 binary patches with normal C++ in `ModOrganizer2/modorganizer`. Dropping one giant 2,000-line diff on maintainers rarely goes well, so this splits the work into small, reviewable PRs that each pay for themselves with a clear benchmark or bugfix.
 
-## Part 1: `ModOrganizer2/usvfs` PR stack (from `upstream/fast-usvfs`)
+## Part 1: `ModOrganizer2/usvfs` PRs from `upstream/fast-usvfs`
 
-Branch `upstream/fast-usvfs` is based directly on upstream PR #99 (`bd4bfc6`) and contains zero MO2 binary patches and zero game-specific code. It should be split into four focused PRs so maintainers can review and benchmark each layer independently.
+Branch `upstream/fast-usvfs` sits directly on upstream PR #99 commit `bd4bfc6`. It has no MO2 binary patches and no game-specific code. Four focused PRs cover the whole branch.
 
-### PR 1: Compact shared-memory tree and cross-process concurrency hardening
-- **Files:** `src/shared/shared_memory.h`, `src/shared/directory_tree.h`, `src/shared/tree_container.h`, `src/usvfs_dll/redirectiontree.h`, `src/usvfs_dll/hookcontext.cpp`, `src/usvfs_dll/maptracker.h`
-- **Scope:**
-  - Replace Boost `interprocess::map` and `shared_ptr` per node with `SortedNodeVec`, 8-byte `IntrusiveNodePtr`, 24-byte `ShmStr`, and 40-byte seqlock-protected `CachedFileStat` (verified identical layout and alignment on both x86 and x64 via `static_assert`).
-  - Version the SHM header as `FastMeta_v1` with `magic` and `layoutVersion`.
-  - Add bounded cross-process RW spinlock in `TreeMeta` wired into `HookContext::readAccess` and `HookContext::writeAccess`, with clean lock handoff across SHM growth and `WRITE_CONTEXT()` on `removeMapping()`.
-  - Add 3-slab bulk allocation (`beginBulkNodes`/`endBulkNodes`) and `ensureMinSize()` with parallel page prefaulting.
-  - Migrate `TreeContainer::clear()` to a fresh SHM segment whenever `referenceCount > 1` so other hooked processes never hit freed slab memory.
-- **Verification:** `shared_test_x64`, `shared_test_x86`, `usvfs_test_runner_x64` (4/4 cross-bitness x64/x86 scenarios), and 12 consecutive `clear()` + rebuild cycles.
+### 1. Compact shared-memory tree and cross-process locking
 
-### PR 2: Deferred parallel bulk directory linking
-- **Files:** `src/usvfs_dll/bulk_scan.h`, `src/usvfs_dll/usvfs.cpp`
-- **Scope:**
-  - Batch `usvfsVirtualLinkDirectoryStatic` calls and flush automatically on `usvfsCreateProcessHooked`, `usvfsCreateVFSDump`, `usvfsGetCurrentVFSName`, or other read/sync entry points.
-  - Parallel `FindFirstFileExW(..., FindExInfoBasic, ..., FIND_FIRST_EX_LARGE_FETCH)` scanning with reparse-point cycle detection and error propagation.
-  - Sharded RAM pre-merge and sort for consecutive directory links sharing a destination, emitting into SHM in sorted order while preserving all overridden `.dll`/`.exe` inverse mappings and exact file-overwrites-directory semantics.
-  - Runtime opt-out via `USVFS_NO_PARALLEL_LINK=1`.
-- **Verification:** Byte-for-byte identical `usvfsCreateVFSDump` output against `USVFS_NO_PARALLEL_LINK=1` on both synthetic fixtures (Unicode/emoji, case collisions, skip lists, `LINKFLAG_CREATETARGET`) and a 3,792-mod / 569,628-entry real modlist.
+Touches `src/shared/shared_memory.h`, `src/shared/directory_tree.h`, `src/shared/tree_container.h`, `src/usvfs_dll/redirectiontree.h`, `src/usvfs_dll/hookcontext.cpp`, and `src/usvfs_dll/maptracker.h`.
 
-### PR 3: Win32 TLS hook stack and zero-allocation `Nt*` fast path
-- **Files:** `src/usvfs_dll/hookcallcontext.cpp`, `src/usvfs_dll/fast_runtime.h`, `src/usvfs_dll/hooks/ntdll.cpp`, `src/usvfs_dll/hooks/kernel32.cpp`, `src/usvfs_dll/hooks/directory_scan.cpp`
-- **Scope:**
-  - Replace the hook re-entrancy stack with a 32-bit bitmask in a Win32 `TlsAlloc()` slot preserving `GetLastError()` (safe on threads created prior to injection).
-  - Add `VfsRootFilter` (updated via `TreeMeta::structureEpoch`), `PhysicalRootCache` (with reparse-point/junction safety and cross-process `physRootEpoch`), `StatDirtyCache` + `MappedSourceRootFilter` (`physicalWriteStatEpoch`), and `FastIniCache` (absolute drive paths only, exact Win32 quirks, cross-process `iniEpoch`).
-  - Synthesize directory records from valid `CachedFileStat` entries in `VirtualEntryReader::fill` while `statDirtyEpoch` is unchanged.
-  - Runtime opt-outs via `USVFS_NO_FAST_RUNTIME=1` and `USVFS_NO_STAT_CACHE=1`.
-- **Verification:** Full `usvfs_test_runner_x64`, `usvfs_global_test_runner_x64/x86`, `tvfs_test_x64`, and `scripts/test_fastusvfs_regression.py` (multi-process write-heavy tool mutations, direct physical-alias writes, Win32 INI parity, relative INI + `chdir`, `\\?\UNC\` paths, physical junctions).
+This PR swaps per-node Boost `interprocess::map` red-black trees and `shared_ptr` control blocks for `SortedNodeVec`, 8-byte `IntrusiveNodePtr`, 24-byte `ShmStr`, and a 40-byte seqlock-protected `CachedFileStat`. All struct sizes and alignments are pinned by `static_assert` on both x86 and x64. It also versions the SHM header as `FastMeta_v1` with `magic` and `layoutVersion`, adds a bounded cross-process RW spinlock wired into `HookContext::readAccess` and `HookContext::writeAccess` with `WRITE_CONTEXT()` on `removeMapping()`, adds 3-slab bulk allocation with parallel `ensureMinSize()` prefaulting, and makes `TreeContainer::clear()` migrate to a fresh segment when `referenceCount > 1` so live slabs are never freed under another hooked process.
 
-### PR 4: Packaging and regression tests
-- **Files:** `CMakeLists.txt`, `scripts/test_fastusvfs_regression.py`
-- **Scope:**
-  - Install `LICENSE` and `licenses/` via CMake.
-  - Add automated multi-process regression tests covering dump parity, slab reclamation, write-heavy tool invalidation, INI edge cases, and PE export/CRT verification.
+Verify with `shared_test_x64`, `shared_test_x86`, `usvfs_test_runner_x64` covering all four x64 and x86 cross-bitness scenarios, and repeated `clear()` plus rebuild cycles.
 
-## Part 2: `ModOrganizer2/modorganizer` native C++ PRs (retiring `mo2_252_accel.cpp`)
+### 2. Deferred parallel bulk directory linking
 
-Every MO2 2.5.2 runtime patch in `src/usvfs_dll/mo2_252_accel.cpp` exists only because MO2 2.5.2 is already shipped as a binary. Each maps cleanly to a small native C++ change in `ModOrganizer2/modorganizer` (and `modorganizer-uibase` where applicable):
+Touches `src/usvfs_dll/bulk_scan.h` and `src/usvfs_dll/usvfs.cpp`.
 
-### MO2 PR 1: Replace `DirectoryRefresher` 1 ms spin-poll with a condition variable
-- **Replaces:** `Mo2PollYield` (`ModOrganizer.exe+0x5DFA0`)
-- **Problem in MO2 2.5.2:** `DirectoryRefresher` worker threads call `std::this_thread::sleep_for(1ms)` in a loop while waiting for a free buffer or handle from the pool. With Windows' default 15.6 ms timer tick, each 1 ms sleep stretches to ~15.6 ms, burning 3.5 to 5.0 s of idle wall time across 16 workers during startup refresh.
-- **Native fix:** Replace the `sleep_for(1ms)` retry loops in `DirectoryRefresher` with a `std::mutex` + `std::condition_variable` (or `std::counting_semaphore` in C++20) signaled when a buffer/handle returns to the pool. Zero busy-waiting, zero `timeBeginPeriod(1)` needed.
+This PR queues consecutive `usvfsVirtualLinkDirectoryStatic` calls and flushes them automatically before launching a process or producing a VFS dump. Mod directories scan in parallel via `FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`, including reparse-point cycle detection and error propagation. Consecutive directory links to the same destination pre-merge and sort in RAM across sharded threads before emitting into shared memory in sorted order, keeping all overridden `.dll` and `.exe` inverse mappings and exact file-overwrites-directory behavior. `USVFS_NO_PARALLEL_LINK=1` turns it off at runtime.
 
-### MO2 PR 2: Parallel `meta.ini` pre-read and fast `ModInfoRegular::iniTweaks()` check
-- **Replaces:** `Mo2FastMeta` (`ModOrganizer.exe+0x16F360`)
-- **Problem in MO2 2.5.2:** At startup, MO2 opens `meta.ini` synchronously via `QSettings` on the main thread for every installed mod (twice for many mods: once during `readMeta()` and again in `iniTweaks()`). On 3,792 mods, thousands of `QSettings` constructions stall UI startup by ~2 to 3 s.
-- **Native fix:**
-  - Read `meta.ini` files in parallel during mod list initialization (or cache the parsed `iniTweaks` list inside `ModInfoRegular::readMeta()` instead of re-opening `QSettings` inside `iniTweaks()`).
-  - If keeping a fast-skip scan for `[INI%20Tweaks]` / `[INI Tweaks]`, read the raw file once in `readMeta()` and reuse the parsed result.
+Verify by diffing `usvfsCreateVFSDump` byte-for-byte against `USVFS_NO_PARALLEL_LINK=1` on both synthetic fixtures and a 3,792-mod real list.
 
-### MO2 PR 3: Reuse `DirectoryRefresher`'s scanned mod tree for USVFS linking
-- **Replaces:** `PreScan` and `Mo2FastDirRefresh` (`ModOrganizer.exe+0x9F820`)
-- **Problem in MO2 2.5.2:** MO2 walks every enabled mod folder once in `DirectoryRefresher` to populate its internal `DirectoryEntry` tree, then discards that filesystem metadata when launching an executable so USVFS must walk all 3,792 mod folders a second time.
-- **Native fix:**
-  - Add an optional USVFS API (or structured batch-link entry point) allowing MO2 to hand its already-refreshed `DirectoryEntry` tree (or pass a fresh directory-change watcher token so stale entries are rescanned) straight into USVFS bulk linking when launching an executable, avoiding duplicate disk walks altogether without any startup pre-scan race.
+### 3. Win32 TLS hook stack and runtime hook caches
 
-## What should NOT be upstreamed to MO2 or USVFS
+Touches `src/usvfs_dll/hookcallcontext.cpp`, `src/usvfs_dll/fast_runtime.h`, `src/usvfs_dll/hooks/ntdll.cpp`, `src/usvfs_dll/hooks/kernel32.cpp`, and `src/usvfs_dll/hooks/directory_scan.cpp`.
 
-- **`ReShadePebFastCheck`** (`dxgi.dll+0x41350`): belongs as an upstream bug/performance PR to [crosire/reshade](https://github.com/crosire/reshade) (checking the loaded module list without calling `GetModuleHandleEx` / filesystem normalization on every DLL load when the delayed-hook list is empty or already checked).
-- **`SkseDllPrefetch`**: game-specific I/O warm-up for Skyrim SE; belongs in an SKSE plugin or launcher helper, not in `ModOrganizer2/usvfs`.
+This PR replaces the hook re-entrancy stack with a 32-bit bitmask in a Win32 `TlsAlloc()` slot that preserves `GetLastError()`, safe even on threads created before injection. On top of that, it adds `VfsRootFilter` synced via `structureEpoch`, `PhysicalRootCache` with automatic bypass on roots containing junctions or symlinks, `StatDirtyCache` plus `MappedSourceRootFilter` for direct physical writes into mapped mod roots, `CachedFileStat` synthesis inside `VirtualEntryReader::fill`, and `FastIniCache` for absolute drive-letter `GetPrivateProfileStringA` and `GetPrivateProfileStringW` calls. `USVFS_NO_FAST_RUNTIME=1` and `USVFS_NO_STAT_CACHE=1` opt out cleanly.
+
+Verify with `usvfs_test_runner_x64`, `usvfs_global_test_runner_x64`, `usvfs_global_test_runner_x86`, `tvfs_test_x64`, and `scripts/test_fastusvfs_regression.py`.
+
+### 4. Packaging and multi-process regression tests
+
+Touches `CMakeLists.txt` and `scripts/test_fastusvfs_regression.py`.
+
+Installs `LICENSE` and `licenses/` during CMake install and adds the automated multi-process regression script covering dump parity, slab reclamation, write-heavy tool patterns, direct physical mod writes, Win32 INI edge cases, `\\?\UNC\` paths, junctions, and PE export plus Release CRT verification.
+
+## Part 2: `ModOrganizer2/modorganizer` PRs to retire `mo2_252_accel.cpp`
+
+Every MO2 patch in `src/usvfs_dll/mo2_252_accel.cpp` exists only because MO2 2.5.2 is already compiled and shipped. Replacing them in MO2's own C++ source is much cleaner and takes surprisingly little code.
+
+### 1. Replace `DirectoryRefresher` 1 ms spin-polls with a condition variable
+
+Replaces `Mo2PollYield` at `ModOrganizer.exe+0x5DFA0`.
+
+In MO2 2.5.2, `DirectoryRefresher` worker threads call `std::this_thread::sleep_for(1ms)` in a loop when waiting for a free buffer or handle from the pool. Under Windows' default 15.6 ms timer resolution, every 1 ms sleep stretches to roughly 15.6 ms, burning 3.5 to 5.0 seconds of wall time across 16 workers at startup. Replacing those retry loops with a `std::mutex` and `std::condition_variable`, or a C++20 `std::counting_semaphore`, signaled when a buffer returns to the pool eliminates the stall without touching `timeBeginPeriod(1)`.
+
+### 2. Read `meta.ini` in parallel and stop reopening it in `ModInfoRegular::iniTweaks()`
+
+Replaces `Mo2FastMeta` at `ModOrganizer.exe+0x16F360`.
+
+During startup, MO2 opens `meta.ini` synchronously via `QSettings` on the main thread for every installed mod, and opens it again inside `iniTweaks()`. Across 3,792 mods, that costs 2 to 3 seconds of UI stall. Reading `meta.ini` files on a worker pool during mod-list load, and caching whether `[INI%20Tweaks]` or `[INI Tweaks]` is present during `readMeta()`, removes the duplicate opens completely.
+
+### 3. Hand `DirectoryRefresher`'s scan directly into USVFS linking
+
+Replaces `PreScan` and `Mo2FastDirRefresh` at `ModOrganizer.exe+0x9F820`.
+
+Right now MO2 walks every enabled mod folder once in `DirectoryRefresher` to build its `DirectoryEntry` tree, then throws that work away when launching a program so USVFS has to walk all 3,792 folders a second time. Adding an optional batch-link API in USVFS that accepts an already-refreshed tree from MO2, paired with a directory-change watcher token so modified mods rescan cleanly, avoids the duplicate disk walk without any pre-scan staleness window.
+
+## What should stay out of MO2 and USVFS
+
+`ReShadePebFastCheck` belongs as a fix in [crosire/reshade](https://github.com/crosire/reshade) so ReShade checks loaded modules directly without repeated path normalization on every DLL load. `SkseDllPrefetch` is Skyrim SE specific I/O warm-up and belongs in an SKSE plugin or launcher helper, not in a general virtual filesystem library.

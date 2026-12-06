@@ -1,91 +1,97 @@
 # FastUSVFS
 
-FastUSVFS is a performance fork of [ModOrganizer2/usvfs](https://github.com/ModOrganizer2/usvfs), built on top of upstream PR #99 (commit `bd4bfc6`). It speeds up virtual filesystem setup and runtime file hooking for large Mod Organizer 2 modlists without changing VFS semantics.
+FastUSVFS is my performance fork of [ModOrganizer2/usvfs](https://github.com/ModOrganizer2/usvfs), built on top of upstream PR #99 at commit `bd4bfc6`. It cuts VFS link time, Mod Organizer 2 startup time, and runtime hook overhead on huge modlists without changing how the virtual filesystem behaves.
 
-On a 3,792-mod Skyrim SE list (Nolvus Awakening 6.0.22, 569,628 virtual entries), FastUSVFS cuts offline VFS linking to 0.90 s with byte-for-byte identical VFS dumps (SHA-256 `2a888662da44c6c5431eeb6e07a8f11ef0a024a3767a353eafdbbfdb85fc930c`), cuts MO2 startup and linking time from 22 to 24 s down to 5.8 to 6.5 s (with the optional MO2 2.5.2 accelerator enabled), and cuts runtime USVFS CPU inside `SkyrimSE.exe` below 1 s.
+Stock USVFS works fine on a 100-mod load order. On a 3,792-mod Skyrim SE list like Nolvus Awakening 6.0.22, with 569,628 virtual entries, it spends 11 to 14 seconds just building the VFS tree and another 6 to 8 seconds of CPU inside `SkyrimSE.exe` walking red-black trees and calling the kernel for loose files that do not exist. FastUSVFS brings the offline 3,792-mod link down to 0.90 seconds with a byte-for-byte identical VFS dump, drops pure USVFS CPU inside `SkyrimSE.exe` under 1 second, and cuts MO2 2.5.2 startup plus linking from 22 to 24 seconds down to 5.8 to 6.5 seconds.
 
-## Repository layout and branches
+## Branches
 
-FastUSVFS separates portable USVFS improvements from optional MO2 2.5.2-specific accelerators:
+I kept the portable USVFS changes completely separate from the MO2 2.5.2 binary patches so the core work can go straight upstream.
 
-- `upstream/fast-usvfs`: portable changes for upstream `ModOrganizer2/usvfs`. Zero MO2 binary patches, zero game-specific code. Builds cleanly for both x64 and x86.
-- `fastusvfs-mo2-2.5.2`: rebased on `upstream/fast-usvfs`. Adds `src/usvfs_dll/mo2_252_accel.h` and `src/usvfs_dll/mo2_252_accel.cpp`, gated behind the CMake option `USVFS_ENABLE_MO2_252_ACCEL` (default `OFF`, x64-only).
+- `upstream/fast-usvfs` holds the portable USVFS rewrite. No MO2 binary patches, no ReShade hooks, no Skyrim code. It builds for both x64 and x86.
+- `fastusvfs-mo2-2.5.2` sits on top of `upstream/fast-usvfs` and adds `src/usvfs_dll/mo2_252_accel.h` and `src/usvfs_dll/mo2_252_accel.cpp`. That module stays compiled out unless you pass `-DUSVFS_ENABLE_MO2_252_ACCEL=ON` on an x64 build, and every feature inside it has an environment-variable kill switch.
+- `upstream-pr99` points at the exact `bd4bfc6` base commit so diffs stay easy to inspect.
 
 ## What changed
 
-### Portable core (`upstream/fast-usvfs`)
+### Compact shared-memory tree
 
-1. **Compact shared-memory tree (`src/shared/directory_tree.h`, `src/shared/tree_container.h`, `src/usvfs_dll/redirectiontree.h`)**
-   - Replaces Boost `interprocess::map` red-black trees and `shared_ptr` control blocks with a sorted contiguous vector (`SortedNodeVec`), intrusive 8-byte pointers (`IntrusiveNodePtr`), compact 24-byte `ShmStr`, and an embedded 40-byte `CachedFileStat` guarded by a 3-state seqlock.
-   - Pre-sizes and prefaults shared memory (`ensureMinSize`) in parallel before bulk insertion, allocating nodes, child vectors, and strings from three contiguous slabs instead of millions of individual `rbtree_best_fit` allocations.
-   - Versions the shared-memory metadata header as `FastMeta_v1` (`magic = 0x46555356`, `layoutVersion = 1`) so mixing incompatible DLLs fails cleanly instead of corrupting memory.
-   - Protects cross-process tree mutations with a bounded RW spinlock in `TreeMeta` wired into `HookContext::readAccess` and `HookContext::writeAccess`, and migrates `TreeContainer::clear()` to a fresh shared-memory segment when other processes still hold references to bulk slabs.
+Stock USVFS stores every virtual node in Boost `interprocess::map` red-black trees with per-node `shared_ptr` control blocks. Linking half a million files triggers millions of small `rbtree_best_fit` shared-memory allocations and scatters pointer chases across memory.
 
-2. **Deferred parallel bulk linking (`src/usvfs_dll/usvfs.cpp`, `src/usvfs_dll/bulk_scan.h`)**
-   - Batches consecutive `VirtualLinkDirectoryStatic` calls and scans mod folders in parallel with `FindFirstFileExW(..., FindExInfoBasic, ..., FIND_FIRST_EX_LARGE_FETCH)`, with reparse-point cycle detection and exact skip-directory/skip-suffix handling.
-   - Pre-merges and sorts consecutive directory links targeting the same destination in RAM across sharded worker threads before emitting into shared memory in sorted order (`O(1)` append per entry), preserving all overridden `.dll`/`.exe` inverse mappings.
-   - Defers freeing temporary merge structures off the critical path on a pinned background thread.
+FastUSVFS replaces those maps in `src/shared/directory_tree.h`, `src/shared/tree_container.h`, and `src/usvfs_dll/redirectiontree.h` with sorted contiguous vectors, 8-byte intrusive pointers, compact 24-byte shared-memory strings, and an embedded 40-byte `CachedFileStat` protected by a 3-state seqlock. Before bulk linking starts, `ensureMinSize()` pre-sizes and prefaults shared memory across worker threads, then carves nodes, child arrays, and strings out of three contiguous slabs.
 
-3. **Runtime hook caches (`src/usvfs_dll/fast_runtime.h`, `src/usvfs_dll/hooks/ntdll.cpp`, `src/usvfs_dll/hooks/kernel32.cpp`, `src/usvfs_dll/hooks/directory_scan.cpp`, `src/usvfs_dll/hookcallcontext.cpp`)**
-   - Replaces the hook re-entrancy stack with a 32-bit bitmask stored in an explicit Win32 `TlsAlloc()` slot that preserves `GetLastError()`.
-   - Adds a zero-allocation `Nt*` fast path (`tryFastNtReroute`), a mapped-root prefix filter (`VfsRootFilter`), and a physical-root snapshot (`PhysicalRootCache`) that short-circuits negative probes on unmapped loose files without kernel syscalls while automatically skipping roots with reparse points or junctions.
-   - Serves `GetFileAttributesW`, `GetFileAttributesExW`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and `NtQueryDirectoryFile` from cached `CachedFileStat` entries with cross-process epoch invalidation (`statDirtyEpoch`, `physicalWriteStatEpoch` via `MappedSourceRootFilter`, `physRootEpoch`, `iniEpoch`, `structureEpoch`).
-   - Adds a Win32-compatible read-through INI cache (`FastIniCache`) for absolute drive-letter `GetPrivateProfileStringA/W` calls, invalidated across processes on any write, move, copy, or delete.
+Because the internal shared-memory layout changed, the metadata block is versioned as `FastMeta_v1` with magic `0x46555356` and `layoutVersion = 1`. Mixing FastUSVFS with a stock DLL fails cleanly instead of reading garbage. Cross-process tree mutations run under a bounded reader-writer spinlock in `TreeMeta` wired into `HookContext::readAccess` and `HookContext::writeAccess`, and `TreeContainer::clear()` migrates to a fresh shared-memory segment whenever other hooked processes still hold references to existing slabs.
 
-### Optional MO2 2.5.2 and launch accelerators (`fastusvfs-mo2-2.5.2`, `USVFS_ENABLE_MO2_252_ACCEL=ON`)
+### Parallel bulk linking
 
-All code in `src/usvfs_dll/mo2_252_accel.cpp` verifies exact PE `TimeDateStamp`, `SizeOfImage`, and function prologue bytes before installing any patch, pins the DLL in memory, uses `PAGE_EXECUTE_READ` trampolines (no RWX), and runs live parity checks that auto-disable on any mismatch.
+In `src/usvfs_dll/usvfs.cpp` and `src/usvfs_dll/bulk_scan.h`, consecutive `usvfsVirtualLinkDirectoryStatic` calls queue up and flush automatically when a process launches or when a caller asks for a dump or VFS metadata. Worker threads scan mod folders in parallel using `FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`, tracking reparse-point file IDs so directory junction loops cannot trap the scanner.
 
-- **MO2 2.5.2 (`ModOrganizer.exe`, timestamp `0x66af392b`, image size `0x4d0000`):**
-  - `Mo2PollYield`: replaces MO2's 1 ms `sleep_for` spin-poll in `DirectoryRefresher` with `SwitchToThread` plus a short `NtDelayExecution` wait.
-  - `Mo2FastMeta`: pre-scans mod `meta.ini` files in parallel at startup (matching both `[INI Tweaks]` and Qt6-escaped `[INI%20Tweaks]`) to skip redundant `QSettings` opens for mods without INI tweaks.
-  - `PreScan` and `Mo2FastDirRefresh`: scans mod folders once in the background at startup and replays that scan into MO2's initial `DirectoryRefresher` pass. Reuse during VFS linking expires after 15 seconds, invalidates on any parity mismatch, and checks each mod root directory's `LastWriteTime`.
-- **SkyrimSE (`SkyrimSE.exe`):**
-  - `ReShadePebFastCheck`: on matching ReShade `dxgi.dll` (timestamp `0x66e5a620`, image size `0x493000`), confirms via the PEB loader list when no delayed-hook DLLs are loaded, falling back on non-ASCII, 8.3 short names, or `..` paths.
-  - `SkseDllPrefetch`: prefetches SKSE plugin DLLs, plugin configs, `Skyrim - Shaders.bsa` (resolved through the VFS), and `enbcache` on background threads.
+When four or more consecutive directory links target the same destination, FastUSVFS merges and sorts them in RAM across sharded worker threads before writing the final sorted arrays into shared memory in a single pass. Overridden `.dll` and `.exe` entries still go into the inverse tree, and file-overwrites-directory collisions match synchronous linking. Temporary merge buffers free on a pinned background thread after linking finishes.
+
+### Runtime hook caches
+
+Most of the runtime speed comes from `src/usvfs_dll/fast_runtime.h`, `src/usvfs_dll/hookcallcontext.cpp`, and the hooks in `ntdll.cpp`, `kernel32.cpp`, and `directory_scan.cpp`.
+
+First, the hook re-entrancy stack is now a 32-bit bitmask in an explicit Win32 `TlsAlloc()` slot that preserves `GetLastError()`. Unlike C++ `thread_local`, a Win32 TLS slot works safely on threads that already existed before injection.
+
+Second, read-only `NtOpenFile`, `NtCreateFile`, `NtQueryAttributesFile`, and `NtQueryFullAttributesFile` calls hit a zero-allocation stack path. A mapped-root filter skips shared-memory lookups for paths outside every mapped subtree, and `PhysicalRootCache` snapshots mapped destination roots so probes for missing loose files return `NOT_FOUND` without a kernel call. Any root containing a reparse point or junction is skipped automatically so tools like RootBuilder keep working.
+
+Third, `GetFileAttributesW`, `GetFileAttributesExW`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`, and `NtQueryDirectoryFile` read file sizes, timestamps, and attributes straight from `CachedFileStat` while nothing has mutated the VFS. Writes, moves, copies, attribute changes, and deletions bump cross-process epochs in shared memory. Direct physical writes into a mapped mod folder, the pattern used by BodySlide or Synthesis, are caught by `MappedSourceRootFilter` and bump `physicalWriteStatEpoch` so every hooked process falls back to OS stat calls.
+
+Finally, `FastIniCache` caches absolute drive-letter `GetPrivateProfileStringA` and `GetPrivateProfileStringW` reads using exact Win32 parsing quirks, including first-section-wins and first-key-wins rules, and clears across processes via `iniEpoch` on any file mutation.
+
+### Optional MO2 2.5.2 and launch accelerators
+
+When built with `-DUSVFS_ENABLE_MO2_252_ACCEL=ON`, `src/usvfs_dll/mo2_252_accel.cpp` targets a few stubborn bottlenecks outside USVFS itself. I am not crazy about runtime binary patches in general, so every patch here checks exact PE `TimeDateStamp`, `SizeOfImage`, and prologue bytes before touching anything, pins the DLL in memory, switches its trampoline to `PAGE_EXECUTE_READ`, and runs live parity checks that disable the optimization on any mismatch.
+
+On `ModOrganizer.exe` 2.5.2, timestamp `0x66af392b` and image size `0x4d0000`, it fixes three startup stalls. `Mo2PollYield` replaces the 1 ms `sleep_for` spin-poll in `DirectoryRefresher` with `SwitchToThread` and a short `NtDelayExecution` wait. `Mo2FastMeta` scans `meta.ini` files in parallel at startup for both `[INI Tweaks]` and Qt6-escaped `[INI%20Tweaks]` so mods without tweaks skip repeated `QSettings` opens. `PreScan` and `Mo2FastDirRefresh` scan mod folders once in the background and replay that tree into MO2's first refresh pass, then reuse it for linking only if it is under 15 seconds old, has zero parity mismatches, and every mod folder's `LastWriteTime` is unchanged.
+
+On `SkyrimSE.exe`, `ReShadePebFastCheck` checks ReShade `dxgi.dll` at timestamp `0x66e5a620` and image size `0x493000` by inspecting the PEB loader list instead of repeating full-path checks on every DLL load, falling back on non-ASCII names, 8.3 short names, or `..` segments. `SkseDllPrefetch` warms SKSE plugin DLLs, plugin configs, `Skyrim - Shaders.bsa` resolved through the VFS, and `enbcache` on background threads.
+
+All of the MO2 2.5.2 patches belong in MO2 itself as regular C++. [UPSTREAM_PR_PLAN.md](UPSTREAM_PR_PLAN.md) lays out how to retire them cleanly.
 
 ## Benchmarks
 
-Measured on Nolvus Awakening 6.0.22 (3,792 enabled mods, 569,628 VFS entries, Windows 11 26300, SATA SSD):
+Measured on Nolvus Awakening 6.0.22 with 3,792 enabled mods, 569,628 VFS entries, Windows 11 26300, and a SATA SSD.
 
 | Metric | Stock USVFS 0.5.6.1 | FastUSVFS | Notes |
 |---|---:|---:|---|
-| Offline 3,792-mod VFS build (`verify_vfs.py`) | ~11 to 14 s | 0.90 s | Exact SHA-256 dump match (`569,628` lines, `102,965,095` bytes) |
-| MO2 startup + VFS link (`mo2` phase, warm) | 22.1 to 24.5 s | 5.8 to 6.5 s | Measured with `USVFS_ENABLE_MO2_252_ACCEL=ON` on MO2 2.5.2 |
-| Pure USVFS CPU inside `SkyrimSE.exe` launch | ~6 to 8 s | 0.75 to 0.97 s | 10 ms stack sampler across full launch to main menu |
+| Offline 3,792-mod VFS link | 11 to 14 s | 0.90 s | Exact dump match, 569,628 lines, 102,965,095 bytes, SHA-256 `2a888662da44c6c5431eeb6e07a8f11ef0a024a3767a353eafdbbfdb85fc930c` |
+| MO2 startup and VFS link, warm | 22.1 to 24.5 s | 5.8 to 6.5 s | Measured on MO2 2.5.2 with `USVFS_ENABLE_MO2_252_ACCEL=ON` |
+| Pure USVFS CPU inside `SkyrimSE.exe` | 6 to 8 s | 0.75 to 0.97 s | 10 ms stack sampler across full launch to main menu |
 
 ## Installation and rollback
 
-Install both `usvfs_x64.dll` and `usvfs_x86.dll` together. FastUSVFS changes the shared-memory tree layout (`FastMeta_v1`), so mixing FastUSVFS `usvfs_x64.dll` with a stock `usvfs_x86.dll` will break 32-bit executables launched through MO2.
+Install both `usvfs_x64.dll` and `usvfs_x86.dll` together. Because the shared-memory tree layout changed to `FastMeta_v1`, leaving a stock `usvfs_x86.dll` next to FastUSVFS `usvfs_x64.dll` breaks 32-bit executables launched through MO2.
 
 1. Close Mod Organizer 2 and any running games or modding tools.
-2. Open your Mod Organizer 2 folder (next to `ModOrganizer.exe`).
+2. Open the folder containing `ModOrganizer.exe`.
 3. Back up the four stock files: `usvfs_x64.dll`, `usvfs_x86.dll`, `usvfs_proxy_x64.exe`, and `usvfs_proxy_x86.exe`.
-4. Copy the four replacement files from the release archive into the Mod Organizer 2 folder.
-5. To roll back, close Mod Organizer 2, delete the four FastUSVFS files, and restore your backups.
+4. Copy the four replacement files from the release archive into that folder.
+5. To roll back, close MO2, delete those four files, and restore your backups.
 
-## Runtime kill-switches
+## Environment variable switches
 
-Set any of these environment variables to `1` to disable individual features without reinstalling:
+Set any of these to `1` to turn off a single optimization without uninstalling.
 
 | Variable | Effect |
 |---|---|
-| `USVFS_NO_PARALLEL_LINK=1` | Disables deferred parallel bulk linking and falls back to synchronous linking |
-| `USVFS_NO_FAST_RUNTIME=1` | Disables all runtime hook caches (`VfsRootFilter`, `PhysicalRootCache`, `CachedFileStat`, `FastIniCache`) |
+| `USVFS_NO_PARALLEL_LINK=1` | Disables parallel bulk linking and uses synchronous linking |
+| `USVFS_NO_FAST_RUNTIME=1` | Disables all runtime hook caches |
 | `USVFS_NO_STAT_CACHE=1` | Disables `CachedFileStat` shortcuts only |
-| `USVFS_NO_MO2_ACCEL=1` | Disables all MO2 2.5.2, ReShade, and Skyrim launch accelerators |
+| `USVFS_NO_MO2_ACCEL=1` | Disables all MO2 2.5.2, ReShade, and Skyrim accelerators |
 | `USVFS_NO_MO2_POLL_YIELD=1` | Disables the MO2 2.5.2 1 ms spin-poll patch |
-| `USVFS_NO_MO2_FAST_META=1` | Disables parallel `meta.ini` / INI-tweak skipping |
+| `USVFS_NO_MO2_FAST_META=1` | Disables parallel `meta.ini` and INI-tweak skipping |
 | `USVFS_NO_MO2_FAST_DIR=1` | Disables startup `DirectoryRefresher` replay |
 | `USVFS_NO_MO2_PRESCAN=1` | Disables background mod pre-scanning |
 | `USVFS_NO_RESHADE_FASTCHECK=1` | Disables ReShade PEB fast check |
-| `USVFS_NO_SKSE_PREFETCH=1` | Disables SkyrimSE SKSE DLL/config prefetch |
+| `USVFS_NO_SKSE_PREFETCH=1` | Disables SkyrimSE SKSE DLL and config prefetch |
 
 ## Building from source
 
-Requirements: Visual Studio 2022 (MSVC v143), CMake 3.20+, and vcpkg (`VCPKG_ROOT` set).
+You need Visual Studio 2022 with MSVC v143, CMake 3.20 or newer, and vcpkg with `VCPKG_ROOT` set.
 
-Portable build (x64 and x86, no MO2 binary patches):
+Portable x64 and x86 build without MO2 binary patches:
 
 ```powershell
 cmake -S . -B build64 -G "Visual Studio 17 2022" -A x64 `
@@ -101,7 +107,7 @@ cmake -S . -B build32 -G "Visual Studio 17 2022" -A Win32 `
 cmake --build build32 --config Release --parallel
 ```
 
-MO2 2.5.2 accelerated x64 build (on branch `fastusvfs-mo2-2.5.2`):
+MO2 2.5.2 accelerated x64 build from branch `fastusvfs-mo2-2.5.2`:
 
 ```powershell
 cmake -S . -B build64 -G "Visual Studio 17 2022" -A x64 `
@@ -112,11 +118,11 @@ cmake -S . -B build64 -G "Visual Studio 17 2022" -A x64 `
 cmake --build build64 --config Release --parallel
 ```
 
-Built outputs land in `lib/usvfs_x64.dll`, `lib/usvfs_x86.dll`, `bin/usvfs_proxy_x64.exe`, and `bin/usvfs_proxy_x86.exe`.
+Compiled binaries land in `lib/usvfs_x64.dll`, `lib/usvfs_x86.dll`, `bin/usvfs_proxy_x64.exe`, and `bin/usvfs_proxy_x86.exe`.
 
 ## Verification
 
-Run the upstream tests and the FastUSVFS regression suite after building both x64 and x86:
+Run the upstream suites and the FastUSVFS regression script after building both architectures:
 
 ```powershell
 .\test\bin\shared_test_x64.exe
@@ -129,10 +135,10 @@ Run the upstream tests and the FastUSVFS regression suite after building both x6
 python scripts\test_fastusvfs_regression.py
 ```
 
-Note on `tvfs_test_x64.exe`: 181 of 182 tests pass on Windows 11 build 26300. The single failure (`NtQueryDirectoryFileMatchesVirtualEntriesLikeNtdll`, wildcard `<` against `.hidden`) is a pre-existing upstream PR #99 discrepancy on Windows 11 26300 and reproduces identically with `USVFS_NO_FAST_RUNTIME=1`.
+One known quirk on Windows 11 build 26300: `tvfs_test_x64.exe` passes 181 of 182 tests. The lone failure, `NtQueryDirectoryFileMatchesVirtualEntriesLikeNtdll` matching pattern `<` against `.hidden`, is a pre-existing upstream PR #99 mismatch on Win11 26300 and reproduces identically with `USVFS_NO_FAST_RUNTIME=1`.
 
-## License and attribution
+## License and source
 
-FastUSVFS is derived from [ModOrganizer2/usvfs](https://github.com/ModOrganizer2/usvfs) (original author Sebastian Herbord and the Mod Organizer 2 team, including the directory enumeration rewrite in upstream PR #99 commit `bd4bfc6`).
+FastUSVFS is derived from [ModOrganizer2/usvfs](https://github.com/ModOrganizer2/usvfs), originally written by Sebastian Herbord and maintained by the Mod Organizer 2 Team, including the directory enumeration rewrite in PR #99 commit `bd4bfc6`.
 
-It is licensed under the **GNU General Public License v3.0 or later** with the **GPLv3 Section 7 linking exception** preserved verbatim from upstream. See `LICENSE` and `licenses/` for full license texts.
+Source code lives at [https://github.com/theosw/FastUSVFS](https://github.com/theosw/FastUSVFS). Everything is licensed under the GNU General Public License v3.0 or later with the GPLv3 Section 7 linking exception preserved verbatim from upstream. See `LICENSE` and `licenses/` for the full terms.
