@@ -1,10 +1,10 @@
 # Upstream PR plan
 
-The point of keeping `upstream/fast-usvfs` clean is to get the portable fixes merged into `ModOrganizer2/usvfs`, and to replace the temporary MO2 2.5.2 binary patches with normal C++ in `ModOrganizer2/modorganizer`. Dropping one giant 2,000-line diff on maintainers rarely goes well, so this splits the work into small, reviewable PRs that each pay for themselves with a clear benchmark or bugfix.
+The point of keeping `upstream/parallel-usvfs` clean is to get the portable fixes merged into `ModOrganizer2/usvfs`, and to replace the temporary MO2 2.5.2 binary patches with normal C++ in `ModOrganizer2/modorganizer`. Dropping one giant 2,000-line diff on maintainers rarely goes well, so this splits the work into small, reviewable PRs that each pay for themselves with a clear benchmark or bugfix.
 
-## Part 1: `ModOrganizer2/usvfs` PRs from `upstream/fast-usvfs`
+## Part 1: `ModOrganizer2/usvfs` PRs from `upstream/parallel-usvfs`
 
-Branch `upstream/fast-usvfs` sits directly on upstream PR #99 commit `bd4bfc6`. It has no MO2 binary patches and no game-specific code. Four focused PRs cover the whole branch.
+Branch `upstream/parallel-usvfs` sits directly on upstream PR #99 commit `bd4bfc6`. It has no MO2 binary patches and no game-specific code. Four focused PRs cover the whole branch.
 
 ### 1. Compact shared-memory tree and cross-process locking
 
