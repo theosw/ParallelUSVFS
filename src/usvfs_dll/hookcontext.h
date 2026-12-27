@@ -82,6 +82,8 @@ public:
    */
   static std::uint64_t generation();
 
+  static void releaseProcessLocks() noexcept;
+
   /**
    * @return table containing file redirection information
    */

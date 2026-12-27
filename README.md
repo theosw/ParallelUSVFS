@@ -20,7 +20,7 @@ Stock USVFS stores every virtual node in Boost `interprocess::map` red-black tre
 
 Parallel USVFS replaces those maps in `src/shared/directory_tree.h`, `src/shared/tree_container.h`, and `src/usvfs_dll/redirectiontree.h` with sorted contiguous vectors, 8-byte intrusive pointers, compact 24-byte shared-memory strings, and an embedded 40-byte `CachedFileStat` protected by a 3-state seqlock. Before bulk linking starts, `ensureMinSize()` pre-sizes and prefaults shared memory across worker threads, then carves nodes, child arrays, and strings out of three contiguous slabs.
 
-Because the internal shared-memory layout changed, the metadata block is versioned as `FastMeta_v1` with magic `0x46555356` and `layoutVersion = 1`. Mixing Parallel USVFS with a stock DLL fails cleanly instead of reading garbage. Cross-process tree mutations run under a bounded reader-writer spinlock in `TreeMeta` wired into `HookContext::readAccess` and `HookContext::writeAccess`, and `TreeContainer::clear()` migrates to a fresh shared-memory segment whenever other hooked processes still hold references to existing slabs.
+Because the internal shared-memory layout changed, the metadata block is versioned as `FastMeta_v1` with magic `0x46555356` and `layoutVersion = 2`. Mixing Parallel USVFS with a stock DLL fails cleanly instead of reading garbage. Cross-process tree mutations run under a bounded reader-writer lock in `TreeMeta` wired into `HookContext::readAccess` and `HookContext::writeAccess`, and `TreeContainer::clear()` migrates to a fresh shared-memory segment whenever other hooked processes still hold references to existing slabs.
 
 ### Parallel bulk linking
 

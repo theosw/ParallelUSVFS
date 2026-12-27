@@ -239,6 +239,32 @@ TEST(DirectoryTreeTest, SHMAllocationErrorComplex)
   });
 }
 
+TEST(DirectoryTreeTest, RWLockExcludesLiveReaderAndReleasesOnDetach)
+{
+  const std::string shmName =
+      std::string("treetest_rwlock_") + std::to_string(::GetCurrentProcessId());
+  shared_memory_object::remove((shmName + "_1").c_str());
+
+  ContainerType c1(shmName, 64 * 1024);
+  ContainerType c2(shmName, 64 * 1024);
+
+  // Live reader in c1 blocks exclusive writer in c2; timeout must not leak writerState.
+  ASSERT_TRUE(c1.lockShared(50));
+  EXPECT_FALSE(c2.lockExclusive(20));
+  c1.unlockShared();
+
+  ASSERT_TRUE(c2.lockExclusive(50));
+  EXPECT_FALSE(c1.lockShared(20));
+  c2.unlockExclusive();
+
+  // releaseProcessLocks clears reader counts held by a tearing-down process.
+  ASSERT_TRUE(c1.lockShared(50));
+  ASSERT_TRUE(c1.lockShared(50));
+  c1.releaseProcessLocks();
+  ASSERT_TRUE(c2.lockExclusive(50));
+  c2.unlockExclusive();
+}
+
 int main(int argc, char** argv)
 {
   auto logger = spdlog::stdout_logger_mt("usvfs");

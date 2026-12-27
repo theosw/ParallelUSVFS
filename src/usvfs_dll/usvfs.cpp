@@ -1985,6 +1985,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reasonForCall, LPVOID)
 #endif
   } break;
   case DLL_PROCESS_DETACH: {
+    usvfs::HookContext::releaseProcessLocks();
 #if defined(USVFS_ENABLE_MO2_252_ACCEL) && (defined(_M_X64) || defined(__x86_64__))
     usvfs::mo2accel::onDllProcessDetach();
 #endif

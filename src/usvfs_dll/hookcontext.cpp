@@ -124,13 +124,13 @@ HookContext::HookContext(const usvfsParameters& params, HMODULE module)
   spdlog::get("usvfs")->debug("context current shm: {0} (now {1} connections)",
                               m_Parameters->currentSHMName(), userCount);
 
-  s_Instance = this;
-  ++s_Generation;
-
   if (m_Tree.get() == nullptr) {
     USVFS_THROW_EXCEPTION(usage_error()
                           << ex_msg("shm not found") << ex_msg(params.instanceName));
   }
+
+  s_Instance = this;
+  ++s_Generation;
 }
 
 void HookContext::remove(const char* instanceName)
@@ -252,6 +252,14 @@ HookContext::Ptr HookContext::writeAccess(const char*)
 std::uint64_t HookContext::generation()
 {
   return s_Generation.load();
+}
+
+void HookContext::releaseProcessLocks() noexcept
+{
+  if (HookContext* inst = s_Instance) {
+    inst->m_Tree.releaseProcessLocks();
+    inst->m_InverseTree.releaseProcessLocks();
+  }
 }
 
 void HookContext::setDebugParameters(LogLevel level, CrashDumpsType dumpType,

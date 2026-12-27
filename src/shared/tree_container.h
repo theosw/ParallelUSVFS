@@ -80,7 +80,12 @@ public:
    * work
    */
   TreeContainer(const std::string& SHMName, size_t size = 64 * 1024)
-      : m_TreeMeta(nullptr), m_SHMName(SHMName)
+      : m_SHMName(SHMName),
+        m_TreeMeta(nullptr),
+        m_MyPid(::GetCurrentProcessId()),
+        m_MyCreationTime(queryCurrentProcessCreationTime()),
+        m_MyWriterState(makeWriterState(m_MyPid, m_MyCreationTime)),
+        m_MySlotOwner(makeSlotOwner(m_MyPid, m_MyCreationTime))
   {
     std::locale global_loc = std::locale();
     std::locale loc(global_loc, new fs::detail::utf8_codecvt_facet);
@@ -110,9 +115,25 @@ public:
 
   ~TreeContainer()
   {
-    if (unassign(m_SHM, m_TreeMeta)) {
+    releaseProcessLocks();
+    TreeMeta* meta = m_TreeMeta;
+    m_TreeMeta     = nullptr;
+    if (unassign(m_SHM, meta)) {
       bi::shared_memory_object::remove(m_SHMName.c_str());
     }
+  }
+
+  // Release any cross-process SHM RW lock state owned by this process.
+  // Safe to call from DLL_PROCESS_DETACH (atomic SHM stores only, no locks/allocs).
+  void releaseProcessLocks() noexcept
+  {
+    TreeMeta* meta = m_TreeMeta;
+    if (!meta) {
+      return;
+    }
+    unlockExclusiveMeta(meta, m_MyWriterState);
+    releaseLockSlot(meta);
+    m_rwHeldMode = 0;
   }
 
   /**
@@ -172,19 +193,17 @@ public:
   void clear()
   {
     endBulkNodes();
-    if (!m_TreeMeta->bulkSlabs.empty()) {
-      bool soleUser = false;
-      {
-        bi::scoped_lock<bi::interprocess_mutex> lock(m_TreeMeta->mutex);
-        soleUser = (m_TreeMeta->referenceCount <= 1);
-      }
-      if (!soleUser) {
-        // Other hooked processes may still hold NodePtrT references into bulk slabs.
-        // Migrate to a fresh empty SHM block so the old segment & slabs remain valid
-        // until the last subscriber disconnects.
-        createEmptyFreshBlock();
-        return;
-      }
+    bool soleUser = false;
+    {
+      bi::scoped_lock<bi::interprocess_mutex> lock(m_TreeMeta->mutex);
+      soleUser = (m_TreeMeta->referenceCount <= 1);
+    }
+    if (!m_TreeMeta->bulkSlabs.empty() && !soleUser) {
+      // Other hooked processes may still hold NodePtrT references into bulk slabs.
+      // Migrate to a fresh empty SHM block so the old segment & slabs remain valid
+      // until the last subscriber disconnects.
+      createEmptyFreshBlock();
+      return;
     }
     m_TreeMeta->tree->clear();
     if (auto* mgr = m_SHM ? m_SHM->get_segment_manager() : nullptr) {
@@ -195,6 +214,7 @@ public:
       }
     }
     m_TreeMeta->bulkSlabs.clear();
+    reapDeadLockSlots(m_TreeMeta, soleUser);
     bumpIniEpoch();
     bumpPhysRootEpoch();
     bumpStatDirtyEpoch();
@@ -202,25 +222,71 @@ public:
     bumpStructureEpoch();
   }
 
-  // Bounded cross-process RW spinlock on TreeMeta for SortedNodeVec mutation safety.
+  // Bounded cross-process RW lock on TreeMeta for SortedNodeVec mutation safety.
+  // Readers increment their own per-process slot; writers set writerState and drain
+  // other slots, reclaiming slots whose owning process has exited.
   bool lockShared(DWORD timeoutMs = 100) const noexcept
   {
     if (!m_TreeMeta) {
       return false;
     }
-    constexpr std::uint32_t kWriterBit = 0x80000000u;
-    const ULONGLONG deadline           = ::GetTickCount64() + timeoutMs;
+    const std::size_t slotIdx = m_LockSlotIdx.load(std::memory_order_acquire);
+    if (slotIdx == TreeMeta::kNoLockSlot) {
+      return false;
+    }
+    ULONGLONG deadline        = 0;
+    ULONGLONG livenessCheckAt = 0;
+    int spins                 = 0;
+
     for (;;) {
-      std::uint32_t cur = m_TreeMeta->rwLock.load(std::memory_order_acquire);
-      if ((cur & kWriterBit) == 0 && cur < (kWriterBit - 1)) {
-        if (m_TreeMeta->rwLock.compare_exchange_weak(
-                cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      if (slotIdx < TreeMeta::kMaxLockSlots) {
+        auto& state       = m_TreeMeta->lockSlots[slotIdx];
+        std::uint64_t cur = state.load(std::memory_order_relaxed);
+        for (;;) {
+          if ((cur & TreeMeta::kSlotOwnerMask) != m_MySlotOwner) {
+            return false;
+          }
+          if ((cur & TreeMeta::kSlotCountMask) >= TreeMeta::kSlotCountMask) {
+            return false;
+          }
+          if (state.compare_exchange_weak(cur, cur + 1ULL, std::memory_order_seq_cst,
+                                          std::memory_order_relaxed)) {
+            break;
+          }
+        }
+        if (m_TreeMeta->writerState.load(std::memory_order_seq_cst) == 0) {
           return true;
         }
-        continue;
-      }
-      if (::GetTickCount64() >= deadline) {
+        unlockSharedMeta(m_TreeMeta, slotIdx);
+      } else if (slotIdx == TreeMeta::kOverflowSlot) {
+        m_TreeMeta->overflowReaders.fetch_add(1u, std::memory_order_seq_cst);
+        if (m_TreeMeta->writerState.load(std::memory_order_seq_cst) == 0) {
+          m_OverflowHeld.fetch_add(1u, std::memory_order_relaxed);
+          return true;
+        }
+        m_TreeMeta->overflowReaders.fetch_sub(1u, std::memory_order_acq_rel);
+      } else {
         return false;
+      }
+
+      const ULONGLONG now = ::GetTickCount64();
+      if (deadline == 0) {
+        deadline = now + timeoutMs;
+      } else if (now >= deadline) {
+        return false;
+      }
+
+      ++spins;
+      std::uint64_t ws = m_TreeMeta->writerState.load(std::memory_order_acquire);
+      if (ws != 0 && (spins == 64 || (spins > 64 && now >= livenessCheckAt))) {
+        livenessCheckAt          = now + 5;
+        const std::uint32_t wPid = static_cast<std::uint32_t>(ws >> 32);
+        const std::uint32_t wTag = static_cast<std::uint32_t>(ws & 0xFFFFFFFFu);
+        if (!isProcessOwnerAlive(wPid, wTag, 0xFFFFFFFFu)) {
+          m_TreeMeta->writerState.compare_exchange_strong(
+              ws, 0ULL, std::memory_order_acq_rel, std::memory_order_relaxed);
+          continue;
+        }
       }
       ::SwitchToThread();
     }
@@ -228,7 +294,7 @@ public:
 
   void unlockShared() const noexcept
   {
-    unlockSharedMeta(m_TreeMeta);
+    unlockSharedMeta(m_TreeMeta, m_LockSlotIdx.load(std::memory_order_acquire));
   }
 
   bool lockExclusive(DWORD timeoutMs = 100) const noexcept
@@ -236,28 +302,95 @@ public:
     if (!m_TreeMeta) {
       return false;
     }
-    constexpr std::uint32_t kWriterBit = 0x80000000u;
-    const ULONGLONG deadline           = ::GetTickCount64() + timeoutMs;
+    const std::size_t mySlot = m_LockSlotIdx.load(std::memory_order_acquire);
+    if (mySlot == TreeMeta::kNoLockSlot) {
+      return false;
+    }
+    const ULONGLONG deadline = ::GetTickCount64() + timeoutMs;
+
+    // Phase 1: claim exclusive writerState.
+    ULONGLONG writerCheckAt = 0;
+    int writerSpins         = 0;
     for (;;) {
-      std::uint32_t expected = 0;
-      if (m_TreeMeta->rwLock.compare_exchange_weak(
-              expected, kWriterBit, std::memory_order_acq_rel,
+      std::uint64_t expected = 0;
+      if (m_TreeMeta->writerState.compare_exchange_strong(
+              expected, m_MyWriterState, std::memory_order_seq_cst,
               std::memory_order_acquire)) {
-        return true;
+        break;
       }
+      const ULONGLONG now = ::GetTickCount64();
+      if (now >= deadline) {
+        return false;
+      }
+      ++writerSpins;
+      if (writerSpins == 64 || (writerSpins > 64 && now >= writerCheckAt)) {
+        writerCheckAt            = now + 5;
+        const std::uint32_t wPid = static_cast<std::uint32_t>(expected >> 32);
+        const std::uint32_t wTag = static_cast<std::uint32_t>(expected & 0xFFFFFFFFu);
+        if (!isProcessOwnerAlive(wPid, wTag, 0xFFFFFFFFu)) {
+          if (m_TreeMeta->writerState.compare_exchange_strong(
+                  expected, m_MyWriterState, std::memory_order_seq_cst,
+                  std::memory_order_acquire)) {
+            break;
+          }
+          continue;
+        }
+      }
+      ::SwitchToThread();
+    }
+
+    // Phase 2: drain active readers in every other process slot, reclaiming dead ones.
+    for (std::size_t i = 0; i < TreeMeta::kMaxLockSlots; ++i) {
+      if (i == mySlot) {
+        continue;
+      }
+      std::uint64_t cur = m_TreeMeta->lockSlots[i].load(std::memory_order_seq_cst);
+      if ((cur & TreeMeta::kSlotCountMask) == 0) {
+        continue;
+      }
+      ULONGLONG slotCheckAt = 0;
+      int slotSpins         = 0;
+      while ((cur & TreeMeta::kSlotCountMask) != 0) {
+        const ULONGLONG now = ::GetTickCount64();
+        if (now >= deadline) {
+          unlockExclusiveMeta(m_TreeMeta, m_MyWriterState);
+          return false;
+        }
+        ++slotSpins;
+        if (slotSpins == 64 || (slotSpins > 64 && now >= slotCheckAt)) {
+          slotCheckAt              = now + 5;
+          const std::uint32_t pid  = static_cast<std::uint32_t>(cur >> 32);
+          const std::uint32_t tag  = static_cast<std::uint32_t>((cur >> 16) & 0xFFFFu);
+          if (!isProcessOwnerAlive(pid, tag, 0xFFFFu)) {
+            if (m_TreeMeta->lockSlots[i].compare_exchange_strong(
+                    cur, 0ULL, std::memory_order_acq_rel, std::memory_order_acquire)) {
+              break;
+            }
+            continue;
+          }
+        }
+        ::SwitchToThread();
+        cur = m_TreeMeta->lockSlots[i].load(std::memory_order_seq_cst);
+      }
+    }
+
+    while (m_TreeMeta->overflowReaders.load(std::memory_order_seq_cst) != 0) {
       if (::GetTickCount64() >= deadline) {
+        unlockExclusiveMeta(m_TreeMeta, m_MyWriterState);
         return false;
       }
       ::SwitchToThread();
     }
+
+    return true;
   }
 
   void unlockExclusive() const noexcept
   {
-    unlockExclusiveMeta(m_TreeMeta);
+    unlockExclusiveMeta(m_TreeMeta, m_MyWriterState);
   }
 
-  // Re-entrant per-process cross-process RW lock helpers (called under HookContext::m_Mutex).
+  // Re-entrant per-process cross-process RW lock helpers.
   void enterRead(DWORD timeoutMs = 100) const noexcept
   {
     if (m_rwWriteDepth == 0 && m_rwReadDepth == 0) {
@@ -274,7 +407,7 @@ public:
       --m_rwReadDepth;
     }
     if (m_rwReadDepth == 0 && m_rwWriteDepth == 0 && m_rwHeldMode == 1) {
-      unlockSharedMeta(m_TreeMeta);
+      unlockShared();
       m_rwHeldMode = 0;
     }
   }
@@ -283,7 +416,7 @@ public:
   {
     if (m_rwWriteDepth == 0) {
       if (m_rwHeldMode == 1) {
-        unlockSharedMeta(m_TreeMeta);
+        unlockShared();
         m_rwHeldMode = 0;
       }
       if (lockExclusive(timeoutMs)) {
@@ -301,12 +434,31 @@ public:
     if (m_rwWriteDepth == 0) {
       if (m_rwHeldMode == 2) {
         if (m_rwReadDepth > 0) {
+          bool gotRead = false;
           if (m_TreeMeta) {
-            m_TreeMeta->rwLock.store(1u, std::memory_order_release);
+            const std::size_t idx = m_LockSlotIdx.load(std::memory_order_acquire);
+            if (idx < TreeMeta::kMaxLockSlots) {
+              auto& state       = m_TreeMeta->lockSlots[idx];
+              std::uint64_t cur = state.load(std::memory_order_relaxed);
+              while ((cur & TreeMeta::kSlotOwnerMask) == m_MySlotOwner &&
+                     (cur & TreeMeta::kSlotCountMask) < TreeMeta::kSlotCountMask) {
+                if (state.compare_exchange_weak(cur, cur + 1ULL,
+                                                std::memory_order_acq_rel,
+                                                std::memory_order_relaxed)) {
+                  gotRead = true;
+                  break;
+                }
+              }
+            } else if (idx == TreeMeta::kOverflowSlot) {
+              m_TreeMeta->overflowReaders.fetch_add(1u, std::memory_order_acq_rel);
+              m_OverflowHeld.fetch_add(1u, std::memory_order_relaxed);
+              gotRead = true;
+            }
+            unlockExclusiveMeta(m_TreeMeta, m_MyWriterState);
           }
-          m_rwHeldMode = 1;
+          m_rwHeldMode = gotRead ? 1 : 0;
         } else {
-          unlockExclusiveMeta(m_TreeMeta);
+          unlockExclusiveMeta(m_TreeMeta, m_MyWriterState);
           m_rwHeldMode = 0;
         }
       } else if (m_rwReadDepth > 0 && m_rwHeldMode == 0) {
@@ -739,8 +891,13 @@ private:
       bulkSlabs.clear();
     }
 
-    static constexpr std::uint32_t kMagic         = 0x46555356u;  // "FUSV"
-    static constexpr std::uint32_t kLayoutVersion = 1u;
+    static constexpr std::uint32_t kMagic          = 0x46555356u;  // "FUSV"
+    static constexpr std::uint32_t kLayoutVersion  = 2u;
+    static constexpr std::size_t kMaxLockSlots     = 64u;
+    static constexpr std::size_t kOverflowSlot     = kMaxLockSlots;
+    static constexpr std::size_t kNoLockSlot       = static_cast<std::size_t>(-1);
+    static constexpr std::uint64_t kSlotOwnerMask  = 0xFFFFFFFFFFFF0000ULL;
+    static constexpr std::uint64_t kSlotCountMask  = 0x000000000000FFFFULL;
 
     std::uint32_t magic{kMagic};
     std::uint32_t layoutVersion{kLayoutVersion};
@@ -748,7 +905,18 @@ private:
     long referenceCount;
     bool outdated;
     bi::interprocess_mutex mutex;
-    std::atomic<std::uint32_t> rwLock{0};
+    // High 32 bits: exclusive writer PID (0 = unlocked). Low 32 bits: creation-time tag.
+    std::atomic<std::uint64_t> writerState{0};
+    std::atomic<std::uint32_t> overflowReaders{0};
+    std::uint32_t reservedPad{0};
+    // Keep writerState/outdated off lockSlots[0]'s cache line.
+    std::uint64_t cacheLinePad[7]{};
+    // Packed per-process reader slots: bits 32..63 = PID (0 = free),
+    // bits 16..31 = creation-time tag (ABA/PID-reuse guard), bits 0..15 = reader count.
+    std::atomic<std::uint64_t> lockSlots[kMaxLockSlots]{};
+    static_assert(sizeof(std::atomic<std::uint64_t>) == 8 &&
+                      alignof(std::atomic<std::uint64_t>) == 8,
+                  "lockSlots layout must match between x86 and x64");
     std::atomic<std::uint64_t> iniEpoch{1};
     std::atomic<std::uint64_t> physRootEpoch{1};
     std::atomic<std::uint64_t> statDirtyEpoch{1};
@@ -760,37 +928,221 @@ private:
   std::string m_SHMName;
   std::shared_ptr<SharedMemoryT> m_SHM;
   TreeMeta* m_TreeMeta;
-  TreeT* m_BulkCur                           = nullptr;
-  size_t m_BulkRem                           = 0;
-  char* m_BulkStrCur                         = nullptr;
-  size_t m_BulkStrRem                        = 0;
-  typename TreeT::NodeEntry* m_BulkEntryCur  = nullptr;
-  size_t m_BulkEntryRem                      = 0;
-  mutable int m_rwReadDepth                  = 0;
-  mutable int m_rwWriteDepth                 = 0;
-  mutable int m_rwHeldMode                   = 0;  // 0=none, 1=shared, 2=exclusive
+  TreeT* m_BulkCur                                = nullptr;
+  size_t m_BulkRem                                = 0;
+  char* m_BulkStrCur                              = nullptr;
+  size_t m_BulkStrRem                             = 0;
+  typename TreeT::NodeEntry* m_BulkEntryCur       = nullptr;
+  size_t m_BulkEntryRem                           = 0;
+  std::uint32_t m_MyPid                           = 0;
+  std::uint64_t m_MyCreationTime                  = 0;
+  std::uint64_t m_MyWriterState                   = 0;
+  std::uint64_t m_MySlotOwner                     = 0;
+  mutable std::atomic<std::size_t> m_LockSlotIdx{TreeMeta::kNoLockSlot};
+  mutable std::atomic<std::uint32_t> m_OverflowHeld{0};
+  mutable int m_rwReadDepth                       = 0;
+  mutable int m_rwWriteDepth                      = 0;
+  mutable int m_rwHeldMode                        = 0;  // 0=none, 1=shared, 2=exclusive
 
-  static void unlockSharedMeta(TreeMeta* meta) noexcept
+  static std::uint64_t queryCurrentProcessCreationTime() noexcept
   {
+    FILETIME ct{}, et{}, kt{}, ut{};
+    if (!::GetProcessTimes(::GetCurrentProcess(), &ct, &et, &kt, &ut)) {
+      return 0;
+    }
+    return (static_cast<std::uint64_t>(ct.dwHighDateTime) << 32) | ct.dwLowDateTime;
+  }
+
+  static std::uint32_t creationTimeTag(std::uint64_t ct, std::uint32_t mask) noexcept
+  {
+    if (ct == 0) {
+      return 0;
+    }
+    const std::uint32_t raw = static_cast<std::uint32_t>((ct >> 10) ^ (ct >> 26));
+    const std::uint32_t tag = raw & mask;
+    return tag != 0 ? tag : 1u;
+  }
+
+  static std::uint64_t makeWriterState(std::uint32_t pid, std::uint64_t ct) noexcept
+  {
+    return (static_cast<std::uint64_t>(pid) << 32) | creationTimeTag(ct, 0xFFFFFFFFu);
+  }
+
+  static std::uint64_t makeSlotOwner(std::uint32_t pid, std::uint64_t ct) noexcept
+  {
+    return (static_cast<std::uint64_t>(pid) << 32) |
+           (static_cast<std::uint64_t>(creationTimeTag(ct, 0xFFFFu)) << 16);
+  }
+
+  static bool isProcessOwnerAlive(std::uint32_t pid, std::uint32_t expectedTag,
+                                  std::uint32_t tagMask) noexcept
+  {
+    if (pid == 0) {
+      return false;
+    }
+    if (pid == ::GetCurrentProcessId()) {
+      return true;
+    }
+    HANDLE proc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc == nullptr) {
+      // ERROR_INVALID_PARAMETER means the PID does not exist. Treat ERROR_ACCESS_DENIED
+      // conservatively as alive so a lower-privilege caller never steals a live lock.
+      return ::GetLastError() != ERROR_INVALID_PARAMETER;
+    }
+    DWORD exitCode = 0;
+    bool alive     = ::GetExitCodeProcess(proc, &exitCode) && exitCode == STILL_ACTIVE;
+    if (alive && expectedTag != 0) {
+      FILETIME ct{}, et{}, kt{}, ut{};
+      if (::GetProcessTimes(proc, &ct, &et, &kt, &ut)) {
+        const std::uint64_t actualCt =
+            (static_cast<std::uint64_t>(ct.dwHighDateTime) << 32) | ct.dwLowDateTime;
+        if (creationTimeTag(actualCt, tagMask) != expectedTag) {
+          alive = false;
+        }
+      }
+    }
+    ::CloseHandle(proc);
+    return alive;
+  }
+
+  std::size_t claimLockSlot(TreeMeta* meta) noexcept
+  {
+    if (!meta) {
+      return TreeMeta::kNoLockSlot;
+    }
+
+    for (std::size_t i = 0; i < TreeMeta::kMaxLockSlots; ++i) {
+      std::uint64_t expected = 0;
+      if (meta->lockSlots[i].compare_exchange_strong(
+              expected, m_MySlotOwner, std::memory_order_acq_rel,
+              std::memory_order_relaxed)) {
+        return i;
+      }
+    }
+
+    for (std::size_t i = 0; i < TreeMeta::kMaxLockSlots; ++i) {
+      std::uint64_t cur = meta->lockSlots[i].load(std::memory_order_acquire);
+      if (cur == 0) {
+        continue;
+      }
+      const std::uint32_t pid = static_cast<std::uint32_t>(cur >> 32);
+      const std::uint32_t tag = static_cast<std::uint32_t>((cur >> 16) & 0xFFFFu);
+      if (!isProcessOwnerAlive(pid, tag, 0xFFFFu)) {
+        if (meta->lockSlots[i].compare_exchange_strong(
+                cur, m_MySlotOwner, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+          return i;
+        }
+      }
+    }
+
+    return TreeMeta::kOverflowSlot;
+  }
+
+  void releaseLockSlot(TreeMeta* meta) noexcept
+  {
+    const std::size_t idx =
+        m_LockSlotIdx.exchange(TreeMeta::kNoLockSlot, std::memory_order_acq_rel);
     if (!meta) {
       return;
     }
-    std::uint32_t cur = meta->rwLock.load(std::memory_order_relaxed);
-    while ((cur & 0x7FFFFFFFu) > 0) {
-      if (meta->rwLock.compare_exchange_weak(
-              cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-        return;
+    if (idx < TreeMeta::kMaxLockSlots) {
+      auto& state       = meta->lockSlots[idx];
+      std::uint64_t cur = state.load(std::memory_order_acquire);
+      while ((cur & TreeMeta::kSlotOwnerMask) == m_MySlotOwner) {
+        if (state.compare_exchange_weak(cur, 0ULL, std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+          return;
+        }
+      }
+    } else if (idx == TreeMeta::kOverflowSlot) {
+      const std::uint32_t held = m_OverflowHeld.exchange(0u, std::memory_order_acq_rel);
+      if (held > 0) {
+        std::uint32_t cur = meta->overflowReaders.load(std::memory_order_relaxed);
+        while (cur > 0) {
+          const std::uint32_t next = (cur > held) ? (cur - held) : 0u;
+          if (meta->overflowReaders.compare_exchange_weak(
+                  cur, next, std::memory_order_release, std::memory_order_relaxed)) {
+            break;
+          }
+        }
       }
     }
   }
 
-  static void unlockExclusiveMeta(TreeMeta* meta) noexcept
+  void reapDeadLockSlots(TreeMeta* meta, bool soleUser) noexcept
   {
     if (!meta) {
       return;
     }
-    constexpr std::uint32_t kWriterBit = 0x80000000u;
-    meta->rwLock.fetch_and(~kWriterBit, std::memory_order_release);
+    const std::size_t mySlot = m_LockSlotIdx.load(std::memory_order_acquire);
+    for (std::size_t i = 0; i < TreeMeta::kMaxLockSlots; ++i) {
+      if (i == mySlot) {
+        continue;
+      }
+      std::uint64_t cur = meta->lockSlots[i].load(std::memory_order_acquire);
+      if (cur == 0) {
+        continue;
+      }
+      const std::uint32_t pid = static_cast<std::uint32_t>(cur >> 32);
+      const std::uint32_t tag = static_cast<std::uint32_t>((cur >> 16) & 0xFFFFu);
+      if (!isProcessOwnerAlive(pid, tag, 0xFFFFu)) {
+        meta->lockSlots[i].compare_exchange_strong(
+            cur, 0ULL, std::memory_order_acq_rel, std::memory_order_relaxed);
+      }
+    }
+    std::uint64_t ws = meta->writerState.load(std::memory_order_acquire);
+    if (ws != 0 && ws != m_MyWriterState) {
+      const std::uint32_t wPid = static_cast<std::uint32_t>(ws >> 32);
+      const std::uint32_t wTag = static_cast<std::uint32_t>(ws & 0xFFFFFFFFu);
+      if (!isProcessOwnerAlive(wPid, wTag, 0xFFFFFFFFu)) {
+        meta->writerState.compare_exchange_strong(ws, 0ULL, std::memory_order_acq_rel,
+                                                  std::memory_order_relaxed);
+      }
+    }
+    if (soleUser) {
+      meta->overflowReaders.store(0u, std::memory_order_release);
+    }
+  }
+
+  void unlockSharedMeta(TreeMeta* meta, std::size_t slotIdx) const noexcept
+  {
+    if (!meta) {
+      return;
+    }
+    if (slotIdx < TreeMeta::kMaxLockSlots) {
+      auto& state       = meta->lockSlots[slotIdx];
+      std::uint64_t cur = state.load(std::memory_order_relaxed);
+      while ((cur & TreeMeta::kSlotOwnerMask) == m_MySlotOwner &&
+             (cur & TreeMeta::kSlotCountMask) > 0) {
+        if (state.compare_exchange_weak(cur, cur - 1ULL, std::memory_order_release,
+                                        std::memory_order_relaxed)) {
+          return;
+        }
+      }
+    } else if (slotIdx == TreeMeta::kOverflowSlot) {
+      std::uint32_t h = m_OverflowHeld.load(std::memory_order_relaxed);
+      while (h > 0 && !m_OverflowHeld.compare_exchange_weak(
+                          h, h - 1u, std::memory_order_relaxed)) {
+      }
+      std::uint32_t cur = meta->overflowReaders.load(std::memory_order_relaxed);
+      while (cur > 0) {
+        if (meta->overflowReaders.compare_exchange_weak(
+                cur, cur - 1u, std::memory_order_release, std::memory_order_relaxed)) {
+          return;
+        }
+      }
+    }
+  }
+
+  static void unlockExclusiveMeta(TreeMeta* meta,
+                                  std::uint64_t expectedWriter) noexcept
+  {
+    if (!meta || expectedWriter == 0) {
+      return;
+    }
+    meta->writerState.compare_exchange_strong(
+        expectedWriter, 0ULL, std::memory_order_release, std::memory_order_relaxed);
   }
 
   bool registerBulkSlab(void* raw) noexcept
@@ -1075,16 +1427,18 @@ private:
 
     if (oldMeta != nullptr) {
       if (prevHeldMode == 1) {
-        unlockSharedMeta(oldMeta);
+        unlockSharedMeta(oldMeta, m_LockSlotIdx.load(std::memory_order_acquire));
       } else if (prevHeldMode == 2) {
-        unlockExclusiveMeta(oldMeta);
+        unlockExclusiveMeta(oldMeta, m_MyWriterState);
       }
+      releaseLockSlot(oldMeta);
       m_rwHeldMode = 0;
     }
 
     m_SHM      = std::move(nextSHM);
     m_TreeMeta = res.first;
     m_SHMName  = SHMName;
+    m_LockSlotIdx.store(claimLockSlot(m_TreeMeta), std::memory_order_release);
 
     if (prevHeldMode == 2) {
       if (lockExclusive(100)) {
